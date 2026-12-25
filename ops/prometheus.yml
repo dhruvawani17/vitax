@@ -1,0 +1,27 @@
+# Prometheus scrape configuration for NexusForge.
+# Add this job to your prometheus.yml (or pass it with --config.file for a local test).
+#
+#   promtool check config ops/prometheus.yml
+#   prometheus --config.file=ops/prometheus.yml
+#
+# The /metrics endpoint is unauthenticated like the rest of the demo API.
+# Put NexusForge behind your ingress / reverse proxy before exposing it publicly.
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+rule_files:
+  - alerting-rules.yml
+
+scrape_configs:
+  - job_name: nexusforge
+    metrics_path: /metrics
+    scrape_interval: 5s
+    static_configs:
+      - targets:
+          - localhost:8787
+        labels:
+          service: nexusforge
+          # Use the sandbox mode label to keep demo series separate from a live cluster.
+          environment: sandbox

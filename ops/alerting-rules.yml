@@ -1,0 +1,60 @@
+# Prometheus alerting rules for NexusForge.
+# Every series below is exported by GET /metrics on the NexusForge server
+# (see server/src/index.ts). Load this file through `rule_files` in prometheus.yml.
+
+groups:
+  - name: nexusforge.execution
+    rules:
+      - alert: NexusForgeWorkloadFailures
+        expr: increase(nexusforge_workloads_total{status="failed"}[10m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "NexusForge workload failed"
+          description: "At least one workload entered the failed state in the last 10 minutes. Check the Automation → Alerts panel and the workload pipeline for the failing step."
+
+      - alert: NexusForgeActiveAlerts
+        expr: sum(nexusforge_alerts_active{severity=~"warning|critical"}) > 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "NexusForge has unresolved alerts"
+          description: "The control plane is reporting {{ $value }} unresolved warning/critical alert(s). Failure alerts auto-resolve when recovery succeeds; threshold alerts clear when the host returns below the configured limit."
+
+      - alert: NexusForgeStressRunNotClean
+        expr: nexusforge_stress_last_run_info{metric="checks_passed"} < 8
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Latest 20-workload stress run did not pass every proof"
+          description: "Only {{ $value }}/8 proof checks passed in the latest stress run ({{ $labels.status }} mode). A common cause is auto-recovery being disabled in Automation, which fails the recovery check by design."
+
+      - alert: NexusForgeStressCleanupUnverified
+        expr: nexusforge_stress_last_run_info{metric="cleanup_verified"} < 20 and nexusforge_stress_last_run_info{metric="completed"} > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Stress run cleanup proof is incomplete"
+          description: "Only {{ $value }}/20 workloads were verified as cleaned up against the Virtax API. Inspect leaked resources with machine.list / disk.list / network.list / point.list."
+
+      - alert: NexusForgeWorkerCpuHigh
+        expr: max(nexusforge_host_cpu_percent) > 90
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Virtax worker CPU above 90%"
+          description: "The busiest Virtax worker has been above 90% CPU for 5 minutes. Review the scheduler strategy and queue depth in the Observability page."
+
+      - alert: NexusForgeWorkerMemoryHigh
+        expr: max(nexusforge_host_memory_percent) > 90
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Virtax worker memory above 90%"
+          description: "The busiest Virtax worker has been above 90% memory for 5 minutes. Finished workloads are cleaned up automatically; check for retained environments when auto-cleanup is disabled."

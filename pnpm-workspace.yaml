@@ -1,0 +1,8 @@
+packages:
+  - server
+  - web
+allowBuilds:
+  esbuild: true
+  protobufjs: true
+minimumReleaseAgeExclude:
+  - virtax@0.1.19

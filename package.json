@@ -1,0 +1,17 @@
+{
+  "name": "nexusforge",
+  "version": "1.0.0",
+  "private": true,
+  "description": "NexusForge — autonomous execution infrastructure on Virtax microVMs. Build. Execute. Secure. Recover.",
+  "scripts": {
+    "dev": "concurrently -n server,web -c magenta,cyan \"pnpm --filter @nexusforge/server dev\" \"pnpm --filter @nexusforge/web dev\"",
+    "build": "pnpm --filter @nexusforge/web build && pnpm --filter @nexusforge/server typecheck",
+    "start": "pnpm --filter @nexusforge/server start",
+    "typecheck": "pnpm -r typecheck",
+    "cli": "node cli/nexusforge.mjs"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  },
+  "packageManager": "pnpm@11.20.0"
+}
