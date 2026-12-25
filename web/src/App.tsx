@@ -1,5 +1,6 @@
 import { BrowserRouter, Navigate, Route, Routes } from "react-router-dom";
-import { LoaderCircle, RefreshCw, TriangleAlert } from "lucide-react";
+import { KeyRound, LoaderCircle, RefreshCw, TriangleAlert } from "lucide-react";
+import { useState } from "react";
 import { BrandMark, Layout } from "./components/Layout";
 import { Button } from "./components/ui";
 import { errorMessage } from "./lib/format";
@@ -40,6 +41,13 @@ function BootScreen() {
 }
 
 function ErrorScreen({ message, onRetry, retrying }: { message: string; onRetry: () => void; retrying: boolean }) {
+  const { authToken, saveAuthToken, refresh } = useApp();
+  const [token, setToken] = useState(authToken);
+  const authError = /auth|token|401/i.test(message);
+  const applyToken = () => {
+    saveAuthToken(token);
+    window.setTimeout(() => void refresh(), 50);
+  };
   return (
     <div className="relative flex min-h-screen items-center justify-center overflow-hidden px-4">
       <div className="forge-bg" />
@@ -59,6 +67,32 @@ function ErrorScreen({ message, onRetry, retrying }: { message: string; onRetry:
           and the web dev server proxies <span className="font-mono">/api</span> and <span className="font-mono">/metrics</span> to
           it.
         </div>
+        {authError && (
+          <div className="panel mt-4 rounded-xl px-4 py-3.5 text-left">
+            <div className="mb-2 flex items-center gap-1.5 text-[12px] font-medium text-amber-200">
+              <KeyRound size={13} /> API token required / rejected
+            </div>
+            <p className="mb-2 text-[11px] leading-relaxed text-forge-muted">
+              This server has token authentication enabled. Enter a token from <span className="font-mono text-slate-300">NF_AUTH_TOKENS</span> or{" "}
+              <span className="font-mono text-slate-300">NF_API_TOKEN</span>.
+            </p>
+            <div className="flex items-center gap-2">
+              <input
+                type="password"
+                className="input min-w-0 flex-1 font-mono text-[11.5px]"
+                placeholder="Bearer token"
+                value={token}
+                onChange={(event) => setToken(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter") applyToken();
+                }}
+              />
+              <Button variant="primary" size="sm" onClick={applyToken} disabled={!token.trim()}>
+                Save & retry
+              </Button>
+            </div>
+          </div>
+        )}
         <Button variant="primary" size="md" className="mt-4" onClick={onRetry} disabled={retrying}>
           {retrying ? <LoaderCircle size={14} className="animate-spin" /> : <RefreshCw size={14} />}
           Retry connection

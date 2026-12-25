@@ -255,8 +255,8 @@ export function Overview() {
               <span className="font-semibold text-[#ffe2a8]">FlashCI</span> for ephemeral CI,{" "}
               <span className="font-semibold text-[#b8f5e3]">VMShield</span> for untrusted code, and{" "}
               <span className="font-semibold text-[#cfe0ff]">Forge Runtime</span> for everything else. Every workload cold-starts
-              from one pinned golden snapshot, runs in its own network, is proven isolated via the Virtax API, and is destroyed
-              &amp; verified gone.
+              from one pinned golden snapshot, is resized and verified to its requested shape, runs in its own network, is
+              proven isolated via Virtax API read-back plus an active guest egress probe, and is destroyed &amp; verified gone.
             </p>
             <div className="mt-6 flex flex-wrap items-center gap-2.5">
               <Button variant="primary" size="md" className="h-11 px-5" onClick={() => void runStress()} disabled={!ready && !stressRunning}>
@@ -319,7 +319,11 @@ export function Overview() {
         <StatCard
           label="Avg cold start"
           value={fmtMs(stats.avgStartup)}
-          hint={`from golden snapshot · ${stats.startupSamples} samples`}
+          hint={
+            state?.meta.mode === "sandbox"
+              ? `fake control plane timing · not a physical boot · ${stats.startupSamples} samples`
+              : `from golden snapshot · ${stats.startupSamples} samples`
+          }
           icon={Clock}
           accent="text-sky-300"
         />

@@ -9,7 +9,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { api } from "../lib/api";
+import { api, eventsUrl, getAuthToken, setAuthToken } from "../lib/api";
 import { errorMessage } from "../lib/format";
 import type { AppState, BusEvent, Engine, StressRun, Workload } from "../lib/types";
 
@@ -108,6 +108,8 @@ interface AppContextValue {
   loading: boolean;
   error: string | null;
   connected: boolean;
+  authToken: string;
+  saveAuthToken: (token: string) => void;
   refresh: () => Promise<void>;
   toasts: Toast[];
   toast: (message: string, tone?: ToastTone) => void;
@@ -147,6 +149,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [error, setError] = useState<string | null>(null);
   const [connected, setConnected] = useState(false);
   const [toasts, setToasts] = useState<Toast[]>([]);
+  const [authToken, setAuthTokenState] = useState<string>(() => getAuthToken());
   const [newWorkloadOpen, setNewWorkloadOpen] = useState(false);
   const [newWorkloadEngine, setNewWorkloadEngine] = useState<Engine | null>(null);
   const [selectedWorkloadId, setSelectedWorkloadId] = useState<string | null>(null);
@@ -165,6 +168,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
     } finally {
       setLoading(false);
     }
+  }, []);
+
+  const saveAuthToken = useCallback((token: string) => {
+    setAuthToken(token);
+    setAuthTokenState(token.trim());
   }, []);
 
   const dismissToast = useCallback((id: number) => {
@@ -192,7 +200,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
     let source: EventSource | null = null;
     const handlers: { type: string; handler: (event: Event) => void }[] = [];
     try {
-      source = new EventSource("/api/events");
+      source = new EventSource(eventsUrl());
       source.onopen = () => {
         setConnected(true);
         void refresh();
@@ -226,7 +234,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
         source.close();
       }
     };
-  }, [refresh]);
+  }, [refresh, authToken]);
 
   // Poll while the control plane is bootstrapping.
   const metaStatus = state?.meta.status;
@@ -264,6 +272,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       loading,
       error,
       connected,
+      authToken,
+      saveAuthToken,
       refresh,
       toasts,
       toast,
@@ -282,6 +292,8 @@ export function AppProvider({ children }: { children: ReactNode }) {
       loading,
       error,
       connected,
+      authToken,
+      saveAuthToken,
       refresh,
       toasts,
       toast,

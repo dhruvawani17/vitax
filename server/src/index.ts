@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { config as loadEnv } from "dotenv";
 import express, { type NextFunction, type Request, type Response } from "express";
 import cors from "cors";
+import { authInfoFor, authenticate, authorize, authEnabled } from "./auth.js";
 import { bus } from "./bus.js";
 import { HttpError, errorMessage } from "./errors.js";
 import { Runtime, type EnvironmentInput, type WorkloadInput } from "./runtime.js";
@@ -87,8 +88,12 @@ app.get("/api/health", (_req, res) => {
   });
 });
 
+// Everything under /api (except /api/health above) and /metrics goes through
+// token authentication + RBAC when NF_AUTH_TOKENS / NF_API_TOKEN is configured.
+app.use(["/api", "/metrics"], authenticate, authorize);
+
 app.get("/api/state", (_req, res) => {
-  res.json(runtime.getState());
+  res.json({ ...runtime.getState(), auth: authInfoFor(res) });
 });
 
 // ---------------------------------------------------------------------------
@@ -374,6 +379,18 @@ app.get(
 );
 
 // ---------------------------------------------------------------------------
+// Benchmark (real provision -> exec -> snapshot -> cleanup timing)
+// ---------------------------------------------------------------------------
+
+app.post(
+  "/api/benchmark",
+  route(async (_req, res) => {
+    const result = await runtime.runBenchmark();
+    res.json({ benchmark: result });
+  }),
+);
+
+// ---------------------------------------------------------------------------
 // Prometheus metrics
 // ---------------------------------------------------------------------------
 
@@ -584,7 +601,7 @@ app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
 });
 
 const server = app.listen(PORT, HOST, () => {
-  console.log(`[nexusforge] API listening on http://localhost:${PORT} · mode=${runtime.getState().meta.mode} · dashboard=${existsSync(path.join(WEB_DIST, "index.html")) ? "web/dist" : "run vite dev"}`);
+  console.log(`[nexusforge] API listening on http://localhost:${PORT} · mode=${runtime.getState().meta.mode} · auth=${authEnabled() ? "token + RBAC enabled" : "off (set NF_AUTH_TOKENS or NF_API_TOKEN to enable)"} · dashboard=${existsSync(path.join(WEB_DIST, "index.html")) ? "web/dist" : "run vite dev"}`);
 });
 
 let shuttingDown = false;

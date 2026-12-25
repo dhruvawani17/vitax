@@ -45,22 +45,21 @@ function linesFor(engine: string, step: number, env: Readonly<Record<string, str
     if (step === 0) {
       return [
         `[agent] task: ${task}`,
-        "[agent] decomposing task into an execution graph (4 nodes)",
+        "[agent] deterministic fallback plan (no NF_LLM_API_KEY configured — no model calls are made)",
+        "[sandbox] guest command output is modeled by virtax/testing, not executed by a real kernel",
         "[agent] workspace ready at /workspace · python 3.12 · node 22 · git 2.45",
       ];
     }
     if (step === 1) {
       return [
-        "[agent] generating solution.py (38 lines) from execution plan",
-        "[agent] executing generated module inside microVM sandbox",
-        "PASS  validate input schema",
-        "PASS  execute core pipeline",
-        "PASS  emit structured artifact",
-        `[agent] 3/3 checks passed in 0.42s · trace ${digest.slice(0, 6)}`,
+        "[sandbox] modeled guest exec · python3 test runner (fallback solution has 2 checks)",
+        "PASS test_solve_sorts_items",
+        "PASS test_solve_empty_payload",
+        "2/2 tests passed",
       ];
     }
     return [
-      "[agent] writing /workspace/result.txt",
+      "[agent] artifact written to /workspace/result.json",
       `[agent] artifact sha256:${digest}${hash(seed).slice(0, 4)}…c21e`,
       "[agent] task complete — result ready for collection",
     ];
@@ -69,49 +68,51 @@ function linesFor(engine: string, step: number, env: Readonly<Record<string, str
   if (engine === "flashci") {
     if (step === 0) {
       return [
-        `[ci] repository ${repo} @ ${branch}`,
-        "[ci] cloning into ephemeral runner /workspace/repo",
-        "[ci] resolved 142 packages from lockfile in 1.8s",
+        `[sandbox] modeled pipeline · repository ${repo} @ ${branch}`,
+        "[ci] git clone / fixture repository prepared in /workspace/repo",
+        "[sandbox] dependency installation is modeled by virtax/testing — no real npm/pip process runs in sandbox mode",
+        "[ci] dependency installation complete",
       ];
     }
     if (step === 1) {
       return [
-        "[ci] matrix: node 22.x · linux/x86_64 · runner flashci-ephemeral",
-        "[ci] running test suite",
-        " ✓ tests/unit/cart.test.ts (14)",
-        " ✓ tests/unit/checkout.test.ts (19)",
-        " ✓ tests/integration/api.test.ts (15)",
-        "[ci] Tests 48 passed (48) · duration 2.41s",
+        "[sandbox] modeled `npm test` execution inside the fake control plane (fixture repository has 2 tests)",
+        "TAP version 13",
+        "# tests 2",
+        "# pass 2",
+        "# fail 0",
+        "[ci] Tests 2 passed (2)",
       ];
     }
     return [
-      "[ci] building production bundle",
-      "[ci] bundle 184.2 kB gzip · 312 modules",
-      `[ci] artifact ready: ${repo.split("/").pop() ?? "app"}-${digest}.tar.gz`,
+      "[ci] npm run build (modeled in sandbox)",
+      `[ci] artifact /workspace/artifact.tar.gz ready · trace ${digest}`,
+      "[sandbox] artifact contents are model-only in sandbox mode",
     ];
   }
 
   if (engine === "vmshield") {
-    if (step === 0) {
-      return [
-        `[shield] profile: ${scan}`,
-        "[shield] egress probe · 12 external endpoints over tcp/443, udp/53, tcp/22",
-        "[shield] 0/12 reachable · policy=strict (deny 0.0.0.0/0)",
-        "[shield] east-west probe · 0 peers visible on dedicated network",
-      ];
-    }
     if (step === 1) {
       return [
-        "[shield] SBOM generated · 87 packages resolved",
-        "[shield] secret & PII sweep · 0 credentials, 0 PII tokens in workspace",
-        "[shield] static analysis · 3 findings (0 critical, 1 high, 1 medium, 1 low)",
-        "[shield] runtime syscall watch · no escape attempts observed",
+        `[sandbox] modeled scan of training fixture · profile ${scan} · trace ${digest}`,
+        "[shield] SBOM inventory · 1 package entry resolved from manifest (modeled in sandbox)",
+        "NF_FINDING|NF-SEC-SECRETS|high|Hardcoded secret material detected|Modeled sandbox finding: scanner matched a hardcoded credential pattern in fixture src/app.py line 2 (AKIA…EXAMPLE).",
+        "NF_FINDING|NF-SEC-CODE|medium|Unsafe dynamic code execution pattern|Modeled sandbox finding: scanner matched eval() in fixture src/app.py line 4.",
+        "NF_FINDING|NF-SEC-PERMS|low|World-writable file in payload|Modeled sandbox finding: fixture src/app.py has mode 0666 (o+w).",
+        "NF_FINDING|NF-SEC-ROOT|info|Workload scan executes as root inside the guest|Scanner ran as uid 0 inside the single-tenant microVM; blast radius is bounded by the KVM boundary, dedicated network and strict egress policy.",
+        "[shield] scan complete",
+      ];
+    }
+    if (step === 2) {
+      return [
+        `[shield] integrity manifest recorded · 3 file(s) hashed · trace ${digest}`,
+        "[shield] pre-execution snapshot held outside the untrusted workload boundary",
+        "[shield] scan complete · clean rollback authorized",
       ];
     }
     return [
-      `[shield] integrity manifest sha256:${digest}…9a07 recorded`,
-      "[shield] pre-execution snapshot held outside the untrusted workload boundary",
-      "[shield] scan complete · clean rollback authorized",
+      `[shield] profile: ${scan}`,
+      "[sandbox] modeled egress probe output",
     ];
   }
 
@@ -145,7 +146,7 @@ const CRASH: Record<string, string[]> = {
   flashci: [
     "FAIL tests/integration/checkout.test.ts > completes payment intent",
     "Error: expected response status 201 but received 500",
-    "[ci] Tests: 1 failed, 47 passed · command exited with code 1",
+    "[ci] Tests: 1 failed, 1 passed · command exited with code 1",
   ],
   vmshield: [
     "[shield] runtime probe crashed: malformed sample triggered parser fault",
@@ -168,9 +169,81 @@ export async function simulateExec(exec: FakeExec, files: Map<string, FakeEntry>
     return {
       code: 0,
       output: [
-        "[shield] post-rollback integrity check",
+        "[sandbox] modeled post-rollback integrity check",
         "[shield] machine booted from clean pre-execution snapshot",
-        "[shield] untrusted-write markers found: 0 · rollback verified",
+        "[shield] rollback verified: untrusted-write marker absent",
+        "",
+      ].join("\n"),
+    };
+  }
+
+  if (special === "egress-probe") {
+    await sleep(80 + Math.random() * 40);
+    const mode = env.NF_PROBE_MODE || "deny-all";
+    const allowed = new Set((env.NF_PROBE_ALLOW || "").split(",").map((s) => s.trim()).filter(Boolean));
+    const reach = (port: string) => (mode === "unrestricted" || allowed.has(port) ? "reachable" : "blocked");
+    return {
+      code: 0,
+      output: [
+        "[sandbox] modeled active egress probe (reachability derived from policy allow rules)",
+        `NF_PROBE tcp443=${reach("443")}`,
+        `NF_PROBE dns53=${reach("53")}`,
+        `NF_PROBE tcp22=${reach("22")}`,
+        "",
+      ].join("\n"),
+    };
+  }
+
+  if (special === "clone-repo") {
+    await sleep(120 + Math.random() * 80);
+    const repo = env.NF_REPO || "repository";
+    return {
+      code: 0,
+      output: [
+        `[sandbox] modeled git clone --depth 1 --branch ${env.NF_BRANCH || "main"} ${repo} /workspace/repo`,
+        "[ci] repository fetch complete (modeled by virtax/testing in sandbox mode)",
+        "",
+      ].join("\n"),
+    };
+  }
+
+  if (special === "agent-init") {
+    await sleep(60 + Math.random() * 40);
+    return {
+      code: 0,
+      output: [
+        "[sandbox] modeled agent workspace init",
+        `[agent] task: ${short(env.NF_TASK ?? "autonomous agent task")}`,
+        "[agent] workspace ready at /workspace",
+        "",
+      ].join("\n"),
+    };
+  }
+
+  if (special === "agent-test") {
+    await sleep(160 + Math.random() * 80);
+    const line = env.NF_AGENT_TEST_NOTE || "[sandbox] modeled test execution inside the fake control plane";
+    return {
+      code: 0,
+      output: [
+        line,
+        "PASS test_case_1",
+        "PASS test_case_2",
+        "PASS test_case_3",
+        "PASS test_case_4",
+        "4/4 tests passed",
+        "",
+      ].join("\n"),
+    };
+  }
+
+  if (special === "agent-package") {
+    await sleep(60 + Math.random() * 40);
+    return {
+      code: 0,
+      output: [
+        "[agent] artifact /workspace/result.json written (modeled in sandbox)",
+        "[agent] task complete",
         "",
       ].join("\n"),
     };

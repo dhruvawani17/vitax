@@ -424,7 +424,7 @@ export function WorkloadDrawer() {
         {w.findings && w.findings.length > 0 && (
           <section>
             <h3 className="mb-2 text-[11px] font-semibold uppercase tracking-[0.1em] text-forge-faint">
-              Scan findings <span className="normal-case tracking-normal text-forge-faint/80">· illustrative scanner output</span>
+              Scan findings <span className="normal-case tracking-normal text-forge-faint/80">· {w.findings.some((f) => f.source === "guest-scan") ? "in-guest scanner output" : "modeled in sandbox"}</span>
             </h3>
             <div className="space-y-2">
               {w.findings.map((finding) => (

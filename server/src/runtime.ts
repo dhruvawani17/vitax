@@ -27,6 +27,7 @@ import {
   type Alert,
   type AppState,
   type AuditEvent,
+  type BenchmarkResult,
   type ClusterInfo,
   type Engine,
   type EngineStat,
@@ -56,11 +57,13 @@ import {
   ARTIFACT_PATH,
   ENGINE_DEFAULTS,
   ENGINE_LABELS,
-  buildFindings,
+  EGRESS_PROBE_SCRIPT,
   buildPlan,
   describeStep,
+  parseFindings,
   scanProfileLabel,
 } from "./plans.js";
+import { agentLlmConfig, requestAgentPlan, type AgentPlan, type AgentLlmConfig } from "./agent.js";
 import { simulateExec } from "./simulator.js";
 import { average, clamp, egressEquals, fmtMs, percentile, rid, round, sleep } from "./util.js";
 
@@ -262,6 +265,7 @@ export class Runtime {
   private touchedPoints = new Map<string, Set<string>>();
   private cancelControllers = new Map<string, AbortController>();
   private goldenPointId: string | null = null;
+  private baseImage = process.env.NF_BASE_IMAGE?.trim() || "docker.io/library/alpine:3.20";
   private lastInfraRefresh = 0;
   private stressSignatures = new Map<string, string>();
 
@@ -368,7 +372,7 @@ export class Runtime {
       this.state.meta.endpoint = this.state.meta.mode === "sandbox" ? "sandbox://in-process (virtax/testing)" : (process.env.VIRTAX_API ?? "");
       this.state.meta.telemetryNote =
         this.state.meta.mode === "sandbox"
-          ? "Virtax Sandbox: the official virtax/testing fake control plane answers real SDK gRPC calls. Machines, boot disks, networks, points and lifecycle operations are real objects in the control plane; per-workload and host CPU/memory are modeled from allocations."
+          ? "Virtax Sandbox: the official virtax/testing fake control plane answers real SDK gRPC calls. Machines, boot disks, networks, points and lifecycle operations are real objects in the control plane; guest command execution is simulated and per-workload/host CPU and memory are modeled from allocations."
           : "Virtax Live Cluster: inventory, machines, disks, networks and points are real. Per-workload CPU/memory are modeled because no guest metrics service is attached; host usage uses Virtax node statistics when reported.";
       this.audit(
         "system",
@@ -669,23 +673,116 @@ export class Runtime {
 
   private async initializeGolden(): Promise<void> {
     const client = this.requireClient();
-    const baseImage = process.env.NF_BASE_IMAGE?.trim() || "docker.io/library/alpine:3.20";
+    this.baseImage = process.env.NF_BASE_IMAGE?.trim() || "docker.io/library/alpine:3.20";
+    const baseImage = this.baseImage;
     this.writeMeta(`Pulling ${baseImage} and waiting for the boot disk…`);
     const image = await client.image.oci(baseImage, { name: "nexus-golden-rootfs" });
     this.writeMeta("Booting the golden template builder microVM…");
-    const builder = await client.machine.create({
-      name: "nf-golden-builder",
-      from: image,
-      cpus: 1,
-      memory: MiB(512),
-      command: ["sleep", "2147483647"],
-      labels: { "nexusforge.role": "golden-builder" },
-    });
-    await client.machine.until(builder, "running");
+    // The builder gets a generous `most` shape so every workload/environment
+    // booted from the captured point can be resized with machine.resize to the
+    // exact vCPU/RAM envelope the caller requested.
+    let buildNetId: string | undefined;
+    let builder: Machine | undefined;
+    let builderHasNet = false;
+    try {
+      const buildNet = await client.network.create({
+        name: "nf-golden-build-net",
+        labels: { "nexusforge.role": "golden-build" },
+      });
+      buildNetId = buildNet.id;
+      builder = await client.machine.create({
+        name: "nf-golden-builder",
+        from: image,
+        cpus: 1,
+        memory: MiB(512),
+        most: { cpus: 16, memory: GiB(32) },
+        command: ["sleep", "2147483647"],
+        devices: [
+          client.machine.device.net({
+            name: "net0",
+            network: buildNet.id,
+            egress: true,
+          }),
+        ],
+        labels: { "nexusforge.role": "golden-builder" },
+      });
+      builderHasNet = true;
+      await client.machine.until(builder, "running");
+    } catch (error) {
+      // Fall back to an offline builder if network creation is unavailable.
+      if (builder) {
+        try {
+          await this.removeMachineAndBoot(builder.id);
+        } catch {
+          // ignore
+        }
+        builder = undefined;
+      }
+      if (buildNetId) {
+        try {
+          await this.removeNetworkSafe(buildNetId);
+        } catch {
+          // ignore
+        }
+        buildNetId = undefined;
+      }
+      this.audit("template", "warning", "Golden builder network unavailable", errorMessage(error), { actor: "system" });
+      builder = await client.machine.create({
+        name: "nf-golden-builder",
+        from: image,
+        cpus: 1,
+        memory: MiB(512),
+        most: { cpus: 16, memory: GiB(32) },
+        command: ["sleep", "2147483647"],
+        labels: { "nexusforge.role": "golden-builder" },
+      });
+      await client.machine.until(builder, "running");
+    }
     this.trackDisk("__golden__", bootDiskIdOf(builder));
+
+    // Bake the toolchain used by real AgentForge / FlashCI / VMShield plans into
+    // the golden rootfs. In sandbox mode the fake control plane models this
+    // command; on a live cluster it is an actual apk install inside the builder.
+    this.writeMeta("Installing guest toolchain (git, node, npm, python3, pip, busybox networking)…");
+    let toolingOk = false;
+    try {
+      const install = await client.machine.exec(
+        builder.id,
+        [
+          "/bin/sh",
+          "-lc",
+          "set -e; apk add --no-cache git nodejs npm python3 py3-pip curl bind-tools iproute2 >/dev/null; " +
+            "echo TOOLING_OK; git --version; node --version; npm --version; python3 --version",
+        ],
+        { timeout: 420, env: { NF_ENGINE: "general", NF_STEP_INDEX: "0", NF_STEP_DELAY_MS: "120" } },
+      );
+      toolingOk = install.code === 0;
+      if (!toolingOk) {
+        this.audit("template", "warning", "Golden toolchain install failed", "apk add exited non-zero; live CI/scan plans may fail if tools are missing", { actor: "system" });
+      }
+    } catch (error) {
+      this.audit("template", "warning", "Golden toolchain install error", errorMessage(error), { actor: "system" });
+    }
+
+    if (builderHasNet) {
+      try {
+        await client.machine.removeDevice(builder.id, "net0");
+      } catch (error) {
+        this.audit("template", "warning", "Could not detach builder network", errorMessage(error), { actor: "system" });
+      }
+    }
+    if (buildNetId) {
+      try {
+        await this.removeNetworkSafe(buildNetId);
+        buildNetId = undefined;
+      } catch {
+        // best effort; point capture can still proceed
+      }
+    }
+
     this.writeMeta("Capturing the golden point snapshot and waiting for it to become ready…");
     const point = await client.machine.capture(
-      builder,
+      builder.id,
       { name: "nexus-golden-base", labels: { "nexusforge.role": "golden-template" } },
       { wait: true },
     );
@@ -723,7 +820,7 @@ export class Runtime {
       cpus: 1,
       memoryMb: 512,
       ephemeral: false,
-      note: "Pinned microVM snapshot of the base image booted with sleep infinity. Every workload and environment cold-starts from a copy of this point.",
+      note: `Pinned microVM snapshot of ${baseImage} booted with sleep infinity${toolingOk ? " + git/node/npm/python3 toolchain" : ""} (most: 16 vCPU / 32 GiB). Every workload and environment cold-starts from a copy of this point and is resized with machine.resize to its requested shape.`,
     };
     this.goldenPointId = point.id;
     this.state.templates.unshift(template);
@@ -732,7 +829,7 @@ export class Runtime {
       "template",
       "success",
       "Golden snapshot captured",
-      `Point ${point.id} captured from ${baseImage}${pinned ? ` and pinned on ${pinnedOn.join(", ") || "matching workers"}` : " (pool-backed)"}`,
+      `Point ${point.id} captured from ${baseImage}${pinned ? ` and pinned on ${pinnedOn.join(", ") || "matching workers"}` : " (pool-backed)"} · toolchain ${toolingOk ? "installed" : "modeled/unavailable"}`,
       { actor: "system" },
     );
 
@@ -1007,7 +1104,6 @@ export class Runtime {
       logs: [],
       metrics: emptyMetrics(),
       stages: defaultStages(),
-      ...(engine === "vmshield" ? { findings: buildFindings(engine, spec) } : {}),
       security: {
         isolation: "dedicated-network",
         egressMode: policy.egressMode,
@@ -1159,11 +1255,15 @@ export class Runtime {
   }
 
   private baseGuestEnv(w: Workload): Record<string, string> {
+    const policy = getPolicy(w.policyId);
     const env: Record<string, string> = {
       NF_ENGINE: w.engine,
       NF_WORKLOAD_ID: w.id,
       NF_ARTIFACT_PATH: ARTIFACT_PATH,
       NF_STEP_DELAY_MS: w.spec.origin === "stress" ? "430" : "540",
+      NF_POLICY_ID: policy.id,
+      NF_PROBE_MODE: policy.egressMode,
+      NF_PROBE_ALLOW: this.probeAllowList(policy),
     };
     if (w.spec.task) env.NF_TASK = w.spec.task;
     if (w.spec.repo) env.NF_REPO = w.spec.repo;
@@ -1171,6 +1271,76 @@ export class Runtime {
     if (w.spec.scanType) env.NF_SCAN = w.spec.scanType;
     if (w.spec.command) env.NF_CUSTOM_COMMAND = w.spec.command;
     return env;
+  }
+
+  /** Egress probe tags the guest should be able to reach under this policy (derived from allow rules). */
+  private expectedProbes(policy = getPolicy("strict")): Record<string, boolean> {
+    if (policy.egressMode === "unrestricted") return { tcp443: true, dns53: true, tcp22: true };
+    const allowed = (protocol: "tcp" | "udp", port: number): boolean =>
+      policy.rules.some(
+        (rule) =>
+          rule.action === "allow" &&
+          rule.protocol === protocol &&
+          (rule.ports === undefined || rule.ports.includes(port)),
+      );
+    return {
+      tcp443: allowed("tcp", 443),
+      dns53: allowed("udp", 53),
+      tcp22: allowed("tcp", 22),
+    };
+  }
+
+  private probeAllowList(policy = getPolicy("strict")): string {
+    const expected = this.expectedProbes(policy);
+    const ports: string[] = [];
+    if (expected.tcp443) ports.push("443");
+    if (expected.dns53) ports.push("53");
+    if (expected.tcp22) ports.push("22");
+    return ports.join(",");
+  }
+
+  /**
+   * Applies the caller's exact vCPU/RAM envelope to a machine booted from a
+   * point (points carry the builder's 1 vCPU / 512 MiB shape with a large
+   * `most`) and verifies the resulting shape against a fresh machine.get.
+   */
+  private async fitShape(client: Client, machine: Machine, cpus: number, memoryMb: number): Promise<{
+    machine: Machine;
+    cpus: number;
+    memoryMb: number;
+  }> {
+    let current = machine;
+    const currentCpus = current.shape?.cpus ?? current.cpus;
+    const currentMemMb = Math.round(Number(current.shape?.memory ?? current.memory) / MiB(1));
+    const wantedMem = Math.max(128, memoryMb);
+    if (currentCpus !== cpus || currentMemMb !== wantedMem) {
+      let resized: Machine | undefined;
+      try {
+        resized = await client.machine.resize(current.id, { cpus, memory: MiB(wantedMem) });
+      } catch (error) {
+        // Virtax grows memory in 128 MiB steps from the point's starting size;
+        // fall back to the next valid step at or above the requested amount.
+        const rounded = Math.max(128, 512 + Math.ceil((wantedMem - 512) / 128) * 128);
+        if (rounded !== wantedMem) {
+          try {
+            resized = await client.machine.resize(current.id, { cpus, memory: MiB(rounded) });
+          } catch {
+            throw error;
+          }
+        } else {
+          throw error;
+        }
+      }
+      current = await client.machine.get(resized.id);
+    }
+    const actualCpus = current.shape?.cpus ?? current.cpus;
+    const actualMemMb = Math.round(Number(current.shape?.memory ?? current.memory) / MiB(1));
+    if (actualCpus !== cpus || actualMemMb < memoryMb) {
+      throw new Error(
+        `MicroVM shape verification failed: requested ${cpus} vCPU / ${memoryMb} MiB but Virtax reports ${actualCpus} vCPU / ${actualMemMb} MiB`,
+      );
+    }
+    return { machine: current, cpus: actualCpus, memoryMb: actualMemMb };
   }
 
   private envForWorkload(w: Workload): Environment | undefined {
@@ -1228,7 +1398,8 @@ export class Runtime {
     pointId: string,
     networkId: string,
     machineName: string,
-  ): Promise<{ machine: Machine; bootDiskId?: string; ip?: string }> {
+    options: { initialEgress?: true | ReturnType<typeof egressFor> } = {},
+  ): Promise<{ machine: Machine; bootDiskId?: string; ip?: string; shapeCpus: number; shapeMemoryMb: number }> {
     const client = this.requireClient();
     const policy = getPolicy(w.policyId);
     const point = await client.point.get(pointId as PointId);
@@ -1238,7 +1409,7 @@ export class Runtime {
     const device = client.machine.device.net({
       name: "net0",
       network: networkId as NetworkId,
-      egress: egressFor(policy) as Egress,
+      egress: (options.initialEgress ?? egressFor(policy)) as Egress,
     });
     const created = await client.machine.create({
       name: machineName,
@@ -1251,7 +1422,9 @@ export class Runtime {
         "nexusforge.policy": w.policyId,
       },
     });
-    const running = await client.machine.until(created, "running");
+    const booted = await client.machine.until(created, "running");
+    const fitted = await this.fitShape(client, booted, w.vcpu, w.memoryMb);
+    const running = fitted.machine;
     const bootDiskId = bootDiskIdOf(running);
     this.trackDisk(w.id, bootDiskId);
     this.trackMachine(w, running.id);
@@ -1262,7 +1435,13 @@ export class Runtime {
     } catch (error) {
       this.log(w, "system", `[forge] warning: could not persist guest env: ${errorMessage(error)}`);
     }
-    return { machine: running, ...(bootDiskId ? { bootDiskId } : {}), ...(ip ? { ip } : {}) };
+    return {
+      machine: running,
+      ...(bootDiskId ? { bootDiskId } : {}),
+      ...(ip ? { ip } : {}),
+      shapeCpus: fitted.cpus,
+      shapeMemoryMb: fitted.memoryMb,
+    };
   }
 
   /** Fallback used only if the golden point is unavailable: start directly from the base OCI image. */
@@ -1270,7 +1449,7 @@ export class Runtime {
     w: Workload,
     networkId: string,
     machineName: string,
-  ): Promise<{ machine: Machine; bootDiskId?: string; ip?: string }> {
+  ): Promise<{ machine: Machine; bootDiskId?: string; ip?: string; shapeCpus: number; shapeMemoryMb: number }> {
     const client = this.requireClient();
     const policy = getPolicy(w.policyId);
     const baseImage = process.env.NF_BASE_IMAGE?.trim() || "docker.io/library/alpine:3.20";
@@ -1295,7 +1474,9 @@ export class Runtime {
         "nexusforge.policy": w.policyId,
       },
     });
-    const running = await client.machine.until(created, "running");
+    const booted = await client.machine.until(created, "running");
+    const fitted = await this.fitShape(client, booted, w.vcpu, w.memoryMb);
+    const running = fitted.machine;
     const bootDiskId = bootDiskIdOf(running);
     this.trackDisk(w.id, bootDiskId);
     this.trackMachine(w, running.id);
@@ -1306,7 +1487,13 @@ export class Runtime {
     } catch {
       // environment is also passed with every exec call
     }
-    return { machine: running, ...(bootDiskId ? { bootDiskId } : {}), ...(ip ? { ip } : {}) };
+    return {
+      machine: running,
+      ...(bootDiskId ? { bootDiskId } : {}),
+      ...(ip ? { ip } : {}),
+      shapeCpus: fitted.cpus,
+      shapeMemoryMb: fitted.memoryMb,
+    };
   }
 
   /** Dedicated network + microVM for one attempt (initial or post-recovery). */
@@ -1330,9 +1517,20 @@ export class Runtime {
     this.upsertWorkloadEnv(w, { networkId: network.id, networkName, lastAction: "Booting microVM from golden snapshot" });
     this.publishWorkload(w);
 
-    const instance = this.goldenPointId
-      ? await this.instantiateFromPoint(w, this.goldenPointId, network.id, attemptName)
-      : await this.instantiateFromBaseImage(w, network.id, attemptName);
+    // VMShield may need to fetch an untrusted repository before locking down to
+    // deny-all. It boots with the CI allowlist, clones, then setEgress(strict)
+    // and only then runs isolation verification.
+    const repoSpec = w.spec.repo?.trim() ?? "";
+    const needsRepoFetch = w.engine === "vmshield" && /^(https?:\/\/|git@|ssh:\/\/)/.test(repoSpec);
+    const initialEgress = needsRepoFetch ? egressFor(getPolicy("ci")) : undefined;
+    let instance: { machine: Machine; bootDiskId?: string; ip?: string; shapeCpus: number; shapeMemoryMb: number };
+    if (this.goldenPointId) {
+      instance = await this.instantiateFromPoint(w, this.goldenPointId, network.id, attemptName, {
+        ...(initialEgress ? { initialEgress } : {}),
+      });
+    } else {
+      instance = await this.instantiateFromBaseImage(w, network.id, attemptName);
+    }
     w.machineName = attemptName;
     w.machineId = instance.machine.id;
     if (!recovering && !w.initialMachineId) w.initialMachineId = instance.machine.id;
@@ -1353,13 +1551,45 @@ export class Runtime {
       }),
       egressMode: policy.egressMode,
       egressRules: policy.rules.length,
+      checks: [
+        {
+          name: "MicroVM shape matches requested vCPU/memory",
+          passed: instance.shapeCpus === w.vcpu && instance.shapeMemoryMb >= w.memoryMb,
+          detail: `Virtax machine.get reports ${instance.shapeCpus} vCPU / ${instance.shapeMemoryMb} MiB (requested ${w.vcpu} vCPU / ${w.memoryMb} MiB) after machine.resize`,
+        },
+        ...(w.security?.checks ?? []).filter((c) => c.name !== "MicroVM shape matches requested vCPU/memory"),
+      ],
     };
+    this.log(
+      w,
+      "system",
+      `[forge] microVM shape verified via Virtax: ${instance.shapeCpus} vCPU · ${instance.shapeMemoryMb} MiB`,
+    );
+
+    if (needsRepoFetch) {
+      const branch = w.spec.branch?.trim() || "main";
+      this.log(w, "system", `[shield] fetching ${repoSpec} @ ${branch} under the CI allowlist before locking down`);
+      const clone = await this.execGuest(
+        w,
+        ["/bin/sh", "-lc", 'set -e; rm -rf /workspace/repo; mkdir -p /workspace; git clone --depth 1 --branch "$NF_BRANCH" "$NF_REPO" /workspace/repo; echo "[shield] repository fetched"'],
+        { env: { NF_BRANCH: branch, NF_REPO: repoSpec, NF_SPECIAL: "clone-repo" }, controller: new AbortController(), timeoutSec: Math.min(180, Math.max(60, w.timeoutSec)) },
+      );
+      if (clone.output) this.log(w, "stdout", clone.output);
+      if (clone.errors) this.log(w, "stderr", clone.errors);
+      if (clone.code !== 0) {
+        throw new ExecutionError(`Could not fetch repository ${repoSpec}: ${clone.errors || `exit ${clone.code}`}`, clone.code || 1);
+      }
+      await client.machine.setEgress(w.machineId as MachineId, "net0", egressFor(policy) as Egress);
+      this.log(w, "system", `[shield] egress locked down to policy "${policy.id}" (${policy.egressMode}) before any code executes`);
+    }
+
     this.upsertWorkloadEnv(w, {
       phase: "running",
       machineId: w.machineId,
       machineName: w.machineName,
       bootDiskId: w.bootDiskId,
       ip: w.ip,
+      memoryMb: instance.shapeMemoryMb,
       lastAction: "MicroVM running",
     });
   }
@@ -1375,6 +1605,48 @@ export class Runtime {
       members[0]?.machine === w.machineId;
     const expected = egressFor(policy);
     const egressOk = net.network === w.networkId && egressEquals(net.egress, expected);
+
+    // Active probe: execute inside the guest and compare observed reachability
+    // with what the policy's allow rules permit. This is what proves actual
+    // enforcement rather than firewall config read-back alone.
+    const expectedProbes = this.expectedProbes(policy);
+    let probeCode = 0;
+    let probeOutput = "";
+    try {
+      const res = await client.machine.exec(
+        w.machineId as MachineId,
+        ["/bin/sh", "-lc", EGRESS_PROBE_SCRIPT],
+        {
+          env: {
+            ...this.baseGuestEnv(w),
+            NF_SPECIAL: "egress-probe",
+            NF_INJECT_CRASH: "0",
+          },
+          timeout: 25,
+        },
+      );
+      probeCode = res.code;
+      probeOutput = new TextDecoder().decode(res.output);
+    } catch (error) {
+      probeCode = 1;
+      probeOutput = `probe exec failed: ${errorMessage(error)}`;
+    }
+    const observed = new Map<string, boolean>();
+    for (const match of probeOutput.matchAll(/NF_PROBE\s+(\w+)=(reachable|blocked)/g)) {
+      observed.set(match[1]!, match[2] === "reachable");
+    }
+    const missing = Object.keys(expectedProbes).filter((key) => !observed.has(key));
+    const mismatches = Object.keys(expectedProbes).filter(
+      (key) => observed.has(key) && observed.get(key) !== expectedProbes[key],
+    );
+    const probeOk = probeCode === 0 && missing.length === 0 && mismatches.length === 0;
+    const observedSummary = Object.keys(expectedProbes)
+      .map((key) => `${key}=${observed.has(key) ? (observed.get(key) ? "reachable" : "blocked") : "no-data"}`)
+      .join(" · ");
+    const expectedSummary = Object.keys(expectedProbes)
+      .map((key) => `${key}=${expectedProbes[key] ? "reachable" : "blocked"}`)
+      .join(" · ");
+
     const checks: SecurityCheck[] = [
       {
         name: "Dedicated Virtax network",
@@ -1392,6 +1664,13 @@ export class Runtime {
             : `${policy.egressMode} policy verified on net0 · ${policy.rules.length} rule(s) read back from Virtax`
           : `net0 egress does not match policy "${policy.id}"`,
       },
+      {
+        name: "Active egress probe from guest matches policy",
+        passed: probeOk,
+        detail: probeOk
+          ? `Guest-observed reachability: ${observedSummary}`
+          : `probe exit ${probeCode}; observed ${observedSummary}; expected ${expectedSummary}${missing.length ? `; missing ${missing.join(",")}` : ""}${mismatches.length ? `; mismatched ${mismatches.join(",")}` : ""}`,
+      },
     ];
     const existing = w.security ?? {
       isolation: "dedicated-network" as const,
@@ -1401,15 +1680,21 @@ export class Runtime {
       rolledBack: false,
       checks: [],
     };
-    const keep = existing.checks.filter(
-      (check) => check.name !== "Dedicated Virtax network" && check.name !== "Egress firewall matches policy",
+    const keepNames = new Set(checks.map((c) => c.name));
+    const keep = existing.checks.filter((check) => !keepNames.has(check.name));
+    w.security = { ...existing, egressVerified: egressOk && probeOk, checks: [...checks, ...keep] };
+    this.log(
+      w,
+      probeOk ? "system" : "stderr",
+      `[shield] active egress probe (${policy.egressMode}): ${observedSummary}${probeOk ? "" : ` — expected ${expectedSummary} (exit ${probeCode})`}`,
     );
-    w.security = { ...existing, egressVerified: egressOk, checks: [...checks, ...keep] };
-    if (!networkOk || !egressOk) {
+    if (!networkOk || !egressOk || !probeOk) {
       throw new Error(
         !networkOk
           ? "Isolation verification failed: dedicated network membership check did not pass"
-          : "Isolation verification failed: egress firewall does not match the security policy",
+          : !egressOk
+            ? "Isolation verification failed: egress firewall does not match the security policy"
+            : `Isolation verification failed: active egress probe did not match policy "${policy.id}" (${observedSummary}; expected ${expectedSummary})`,
       );
     }
     if (w.ip === undefined && net.kind === "net" && net.ip) w.ip = net.ip;
@@ -1462,25 +1747,275 @@ export class Runtime {
     };
   }
 
-  private resultFor(w: Workload): string {
+  private resultFor(w: Workload, output = ""): string {
     switch (w.engine) {
-      case "agentforge":
-        return w.recoveries > 0
-          ? "3/3 checks passed after auto-recovery · artifact /workspace/result.json"
-          : "3/3 checks passed · artifact /workspace/result.json";
-      case "flashci":
-        return "48/48 tests passed · production bundle built";
-      case "vmshield":
-        return "0 egress paths · 3 findings · clean snapshot restored";
+      case "agentforge": {
+        if (w.agent && !w.agent.fallback) {
+          const tests =
+            w.agent.testsPassed !== undefined
+              ? ` · ${w.agent.testsPassed}/${w.agent.testsTotal ?? w.agent.testsPassed} tests passed`
+              : "";
+          return `AgentForge · model ${w.agent.model} · ${w.agent.iterations} iteration(s)${tests} · artifact /workspace/solution.py`;
+        }
+        if (w.agent?.fallback) {
+          return "Deterministic fallback plan completed (no model calls) — set NF_LLM_API_KEY for real model planning · artifact /workspace/solution.py";
+        }
+        return "3/3 checks passed · artifact /workspace/result.json";
+      }
+      case "flashci": {
+        let passed: number | undefined;
+        const direct = /Tests?\s+(\d+)\s+passed/i.exec(output);
+        if (direct) passed = Number(direct[1]);
+        const tap = /# pass (\d+)/i.exec(output);
+        if (tap) passed = Number(tap[1]);
+        const fraction = /(\d+)\/(\d+) tests passed/i.exec(output);
+        if (fraction) passed = Number(fraction[1]);
+        const built = /artifact \/workspace\/artifact\.tar\.gz ready/i.test(output) || /artifact ready/i.test(output);
+        return `${passed !== undefined ? `${passed} tests passed · ` : ""}${built ? "build & package completed" : "pipeline completed"} · artifact /workspace/artifact.tar.gz`;
+      }
+      case "vmshield": {
+        const count = w.findings?.length ?? 0;
+        return `${count} finding(s) · active egress probe + isolation verified · clean snapshot restored`;
+      }
       default:
         return "Job finished · artifact /workspace/result.json";
     }
   }
 
-  private async runSteps(w: Workload, injectCrash: boolean, controller: AbortController): Promise<void> {
+  private applyFindings(w: Workload, output: string): void {
+    const source = this.state.meta.mode === "sandbox" ? "modeled" : "guest-scan";
+    w.findings = parseFindings(output, source);
+  }
+
+  private async execGuest(
+    w: Workload,
+    command: string[],
+    options: { env?: Record<string, string>; timeoutSec?: number; controller: AbortController },
+  ): Promise<{ code: number; output: string; errors: string }> {
     const client = this.requireClient();
     const decoder = new TextDecoder();
+    const timeoutSec = Math.max(5, Math.min(options.timeoutSec ?? w.timeoutSec, 600));
+    try {
+      const result = await client.machine.exec(w.machineId as MachineId, command, {
+        env: { ...this.baseGuestEnv(w), ...(options.env ?? {}) },
+        signal: options.controller.signal,
+        timeout: timeoutSec,
+      });
+      return {
+        code: result.code,
+        output: decoder.decode(result.output).trim(),
+        errors: decoder.decode(result.errors).trim(),
+      };
+    } catch (error) {
+      if (w.cancelRequested || options.controller.signal.aborted) throw new CancelledError();
+      const name = (error as { name?: string })?.name;
+      if (name === "AbortError" || name === "TimeoutError") {
+        throw new ExecutionError(`Execution timed out after ${timeoutSec}s`, 124);
+      }
+      throw error;
+    }
+  }
+
+  private async runAgentLoop(
+    w: Workload,
+    cfg: AgentLlmConfig,
+    injectCrash: boolean,
+    controller: AbortController,
+  ): Promise<string> {
+    let allOutput = "";
+    const sandbox = this.state.meta.mode === "sandbox";
+    const logStep = (text: string) => {
+      this.log(w, "system", text);
+    };
+
+    // 1. Workspace init inside the guest
+    this.setStage(w, "execute", "active", `Agent init · model ${cfg.model}`);
+    const init = await this.execGuest(
+      w,
+      ["/bin/sh", "-lc", 'set -e; mkdir -p /workspace; echo "[agent] task: ${NF_TASK:-autonomous task}"; echo "[agent] workspace ready at /workspace"; python3 --version 2>/dev/null || echo "[agent] python3 missing"'],
+      { env: { NF_STEP_INDEX: "0", NF_SPECIAL: "agent-init" }, controller },
+    );
+    if (init.output) {
+      this.log(w, "stdout", init.output);
+      allOutput += `${init.output}\n`;
+    }
+    if (init.errors) this.log(w, "stderr", init.errors);
+    if (init.code !== 0) throw new ExecutionError(init.errors || "Agent workspace initialization failed", init.code || 1);
+
+    logStep(
+      `[agent] real model loop · provider endpoint ${cfg.baseUrl} · model ${cfg.model} · max ${cfg.maxIterations} iteration(s)` +
+        (sandbox ? " · guest python execution is modeled by virtax/testing in sandbox mode" : " · python3 executes inside the microVM"),
+    );
+
+    if (injectCrash) {
+      this.log(w, "stderr", "[agent] injected failure: agent worker crashed mid-plan on the first attempt");
+      throw new ExecutionError("Injected failure: agent worker crashed mid-plan", 1);
+    }
+
+    const runner = [
+      "import importlib.util, sys, traceback",
+      'sys.path.insert(0, "/workspace")',
+      'spec = importlib.util.spec_from_file_location("test_solution", "/workspace/test_solution.py")',
+      "mod = importlib.util.module_from_spec(spec)",
+      "spec.loader.exec_module(mod)",
+      'fns = [(n, getattr(mod, n)) for n in sorted(dir(mod)) if n.startswith("test_") and callable(getattr(mod, n))]',
+      "if not fns:",
+      '    print("NO TESTS FOUND"); sys.exit(2)',
+      "failed = 0",
+      "for name, fn in fns:",
+      "    try:",
+      "        fn(); print('PASS ' + name)",
+      "    except Exception:",
+      "        failed += 1; print('FAIL ' + name); traceback.print_exc()",
+      'print(f"{len(fns) - failed}/{len(fns)} tests passed")',
+      "sys.exit(1 if failed else 0)",
+    ].join("\n");
+
+    const toB64 = (text: string) => Buffer.from(text, "utf8").toString("base64");
+    let previous: AgentPlan | undefined;
+    let failure: string | undefined;
+    let iterations = 0;
+    let testsPassed: number | undefined;
+    let testsTotal: number | undefined;
+    let succeeded = false;
+
+    for (let iteration = 1; iteration <= cfg.maxIterations; iteration += 1) {
+      this.checkCancelled(w);
+      iterations = iteration;
+      this.setStage(w, "execute", "active", `Agent iteration ${iteration}/${cfg.maxIterations} · planning with ${cfg.model}`);
+      logStep(`[agent] iteration ${iteration}/${cfg.maxIterations} · requesting plan from ${cfg.model}`);
+      this.publishWorkload(w);
+
+      let plan: AgentPlan;
+      try {
+        plan = await requestAgentPlan(
+          {
+            task: w.spec.task?.trim() || "Write a small useful Python module and test it.",
+            iteration,
+            ...(previous && failure ? { previous: { solution: previous.solution, tests: previous.tests }, failure } : {}),
+          },
+          controller.signal,
+        );
+      } catch (error) {
+        if (w.cancelRequested || controller.signal.aborted) throw new CancelledError();
+        throw new ExecutionError(`Agent model call failed: ${errorMessage(error)}`, 1);
+      }
+      const solutionLines = plan.solution.trim().split("\n").length;
+      const testLines = plan.tests.trim().split("\n").length;
+      logStep(`[agent] model returned solution.py (${solutionLines} lines) + test_solution.py (${testLines} lines)`);
+      if (plan.rationale) this.log(w, "stdout", `[agent] rationale: ${plan.rationale}`);
+      previous = plan;
+
+      const script = [
+        "set -e",
+        "mkdir -p /workspace",
+        `printf '%s' '${toB64(plan.solution)}' | base64 -d > /workspace/solution.py`,
+        `printf '%s' '${toB64(plan.tests)}' | base64 -d > /workspace/test_solution.py`,
+        `printf '%s' '${toB64(runner)}' | base64 -d > /workspace/run_tests.py`,
+        "python3 /workspace/run_tests.py",
+      ].join("\n");
+
+      const testEnv: Record<string, string> = {
+        NF_STEP_INDEX: "1",
+        NF_SPECIAL: "agent-test",
+        NF_AGENT_TEST_NOTE: sandbox
+          ? `[agent] model ${cfg.model} iteration ${iteration} · guest python execution modeled by virtax/testing`
+          : `[agent] model ${cfg.model} iteration ${iteration} · executing generated tests in microVM`,
+      };
+      if (failure) testEnv.NF_AGENT_LAST_FAILURE = failure.slice(0, 400);
+      const result = await this.execGuest(w, ["/bin/sh", "-lc", script], { env: testEnv, controller });
+      if (result.output) {
+        this.log(w, "stdout", result.output);
+        allOutput += `${result.output}\n`;
+      }
+      if (result.errors) this.log(w, "stderr", result.errors);
+
+      if (result.code === 0) {
+        const frac = /(\d+)\/(\d+) tests passed/.exec(result.output);
+        if (frac) {
+          testsPassed = Number(frac[1]);
+          testsTotal = Number(frac[2]);
+        } else {
+          const passCount = (result.output.match(/^PASS /gm) ?? []).length;
+          if (passCount > 0) {
+            testsPassed = passCount;
+            testsTotal = passCount;
+          }
+        }
+        succeeded = true;
+        break;
+      }
+
+      failure = `${result.output}\n${result.errors}`.trim();
+      this.log(
+        w,
+        "stderr",
+        `[agent] iteration ${iteration} failed self-tests (exit ${result.code})` +
+          (iteration < cfg.maxIterations ? " — feeding actual failure output back to the model" : ""),
+      );
+      if (iteration < cfg.maxIterations) {
+        logStep(`[agent] repair iteration ${iteration + 1}/${cfg.maxIterations} · sending failure output back to ${cfg.model}`);
+      }
+    }
+
+    if (!succeeded) {
+      throw new ExecutionError(
+        `Agent failed self-tests after ${cfg.maxIterations} iteration(s): ${(failure ?? "unknown failure").split("\n").slice(-3).join(" ").slice(0, 300)}`,
+        1,
+      );
+    }
+
+    w.agent = {
+      model: cfg.model,
+      iterations,
+      ...(testsPassed !== undefined ? { testsPassed } : {}),
+      ...(testsTotal !== undefined ? { testsTotal } : {}),
+      fallback: false,
+      ranInGuest: !sandbox,
+    };
+
+    // 3. Package artifact inside the guest
+    const safeModel = cfg.model.replace(/[^A-Za-z0-9._:-]/g, "");
+    const pkg = await this.execGuest(
+      w,
+      [
+        "/bin/sh",
+        "-lc",
+        `set -e; cd /workspace; printf '{"ok":true,"engine":"agentforge","model":"${safeModel}","iterations":${iterations}}\n' > ${ARTIFACT_PATH}; echo "[agent] artifact ${ARTIFACT_PATH} written"`,
+      ],
+      { env: { NF_STEP_INDEX: "2", NF_SPECIAL: "agent-package" }, controller },
+    );
+    if (pkg.output) {
+      this.log(w, "stdout", pkg.output);
+      allOutput += `${pkg.output}\n`;
+    }
+    if (pkg.errors) this.log(w, "stderr", pkg.errors);
+    if (pkg.code !== 0) throw new ExecutionError(pkg.errors || "Agent artifact packaging failed", pkg.code || 1);
+
+    logStep(
+      `[agent] model loop completed · model ${cfg.model} · ${iterations} iteration(s) · ${testsPassed ?? "?"}/${testsTotal ?? "?"} tests passed${sandbox ? " (suite pass/fail is modeled in sandbox; real in live mode)" : ""}`,
+    );
+    return allOutput;
+  }
+
+  private async runSteps(w: Workload, injectCrash: boolean, controller: AbortController): Promise<string> {
+    if (w.engine === "agentforge") {
+      const cfg = agentLlmConfig();
+      const allowLlmForStress = process.env.NF_STRESS_USE_LLM === "true";
+      if (cfg && !(w.spec.origin === "stress" && !allowLlmForStress)) {
+        return this.runAgentLoop(w, cfg, injectCrash, controller);
+      }
+      w.agent = { model: "deterministic-fallback", iterations: 1, fallback: true };
+      this.log(
+        w,
+        "system",
+        cfg
+          ? "[agent] stress lane uses the deterministic fallback plan (set NF_STRESS_USE_LLM=true to call the model for stress lanes)"
+          : "[agent] NF_LLM_API_KEY not configured — running deterministic fallback plan (no model calls)",
+      );
+    }
     const plan = buildPlan(w.engine, w.spec);
+    let allOutput = "";
     for (let index = 0; index < plan.length; index += 1) {
       this.checkCancelled(w);
       const step = plan[index]!;
@@ -1488,30 +2023,20 @@ export class Runtime {
       this.log(w, "system", `[forge] exec ${index + 1}/${plan.length} · ${step.label}`);
       this.publishWorkload(w);
       const env = this.stepEnv(w, index, step.crashable, injectCrash);
-      let result: { code: number; output: Uint8Array; errors: Uint8Array };
-      try {
-        result = await client.machine.exec(w.machineId as MachineId, step.command, {
-          env,
-          signal: controller.signal,
-          timeout: Math.max(5, Math.min(w.timeoutSec, 300)),
-        });
-      } catch (error) {
-        if (w.cancelRequested || controller.signal.aborted) throw new CancelledError();
-        const name = (error as { name?: string })?.name;
-        if (name === "AbortError" || name === "TimeoutError") {
-          throw new ExecutionError(`Execution timed out after ${w.timeoutSec}s`, 124);
-        }
-        throw error;
+      if (step.special) env.NF_SPECIAL = step.special;
+      const result = await this.execGuest(w, step.command, { env, controller });
+      if (result.output) {
+        this.log(w, "stdout", result.output);
+        allOutput += `${result.output}\n`;
       }
-      const out = decoder.decode(result.output).trim();
-      const err = decoder.decode(result.errors).trim();
-      if (out) this.log(w, "stdout", out);
-      if (err) this.log(w, "stderr", err);
+      if (result.errors) this.log(w, "stderr", result.errors);
+      if (w.engine === "vmshield") this.applyFindings(w, allOutput);
       if (result.code !== 0) {
-        const firstError = err.split("\n").find((line) => line.trim().length > 0);
+        const firstError = result.errors.split("\n").find((line) => line.trim().length > 0);
         throw new ExecutionError(firstError ?? `Step "${step.label}" exited with code ${result.code}`, result.code);
       }
     }
+    return allOutput;
   }
 
   // -------------------------------------------------------------------------
@@ -1560,17 +2085,18 @@ export class Runtime {
     this.publishWorkload(w);
     let attemptIndex = 0;
     const injectCrash = w.spec.failOnce;
+    let executionOutput = "";
 
     for (;;) {
       this.checkCancelled(w);
       w.attempts += 1;
       const attemptStarted = Date.now();
       try {
-        await this.runSteps(w, injectCrash && attemptIndex === 0, controller);
+        executionOutput = await this.runSteps(w, injectCrash && attemptIndex === 0, controller);
         w.exitCode = 0;
         w.executedAt = Date.now();
         w.executionMs = w.executedAt - attemptStarted;
-        w.result = this.resultFor(w);
+        w.result = this.resultFor(w, executionOutput);
         this.setStage(w, "execute", "done", `${w.result} · attempt ${w.attempts} · ${w.executionMs} ms`);
         this.log(w, "system", `[forge] execution finished · exit 0 · ${w.executionMs} ms`);
         break;
@@ -1670,6 +2196,7 @@ export class Runtime {
       this.log(w, "system", "[shield] destroying untrusted microVM and boot disk, then restoring the pre-execution snapshot");
       this.publishWorkload(w);
       await this.rollbackWorkload(w, controller);
+      w.result = this.resultFor(w, executionOutput);
       this.setStage(w, "rollback", "done", `Restored from ${w.preSnapshotId} as ${w.restoreMachineId} · boot verified`);
     } else {
       this.setStage(w, "rollback", "skipped", "Policy does not require rollback");
@@ -1878,13 +2405,19 @@ export class Runtime {
     let verifyCode = 0;
     let verifyOut = "";
     try {
-      const res = await client.machine.exec(w.machineId as MachineId, ["/bin/sh", "-lc", "echo verify-restore"], {
+      const verifyScript =
+        'set -e; if [ -e /workspace/.nf-untrusted-write ]; then echo "[shield] rollback check failed: untrusted-write marker survived" >&2; exit 1; fi; echo "[shield] rollback verified: untrusted-write marker absent from restored snapshot"';
+      const res = await client.machine.exec(w.machineId as MachineId, ["/bin/sh", "-lc", verifyScript], {
         env: { ...this.baseGuestEnv(w), NF_SPECIAL: "verify-restore", NF_INJECT_CRASH: "0" },
         signal: controller.signal,
         timeout: 30,
       });
       verifyCode = res.code;
       verifyOut = decoder.decode(res.output).trim();
+      if (res.errors.length > 0) {
+        const errText = decoder.decode(res.errors).trim();
+        if (errText) this.log(w, "stderr", errText);
+      }
     } catch (error) {
       if (w.cancelRequested || controller.signal.aborted) throw new CancelledError();
       throw new RollbackError(`Boot verification of restored microVM failed: ${errorMessage(error)}`);
@@ -2080,22 +2613,25 @@ export class Runtime {
         on: worker.name,
         labels: { "nexusforge.environment": env.id, "nexusforge.policy": policyId },
       });
-      const running = await client.machine.until(created, "running");
+      const booted = await client.machine.until(created, "running");
+      const fitted = await this.fitShape(client, booted, cpus, memoryMb);
+      const running = fitted.machine;
       env.machineId = running.id;
       env.machineName = machineName;
       env.bootDiskId = bootDiskIdOf(running);
+      env.memoryMb = fitted.memoryMb;
       const net = running.devices.find((d) => d.kind === "net" && d.name === "net0");
       if (net && net.kind === "net" && net.ip) env.ip = net.ip;
       env.worker = running.on || worker.name;
       env.phase = "running";
-      env.lastAction = "Running · cold-started from snapshot";
+      env.lastAction = `Running · cold-started from snapshot · ${fitted.cpus} vCPU / ${fitted.memoryMb} MiB verified`;
       env.labels = { ...(env.labels ?? {}), sourcePoint: fromPoint };
       bus.publish({ type: "environment.updated", payload: structuredClone(env) });
       this.audit(
         "environment",
         "success",
         "Environment provisioned",
-        `${name} · ${env.machineId} on ${env.worker} · network ${env.networkId}${seed ? " (seed environment)" : ""}`,
+        `${name} · ${env.machineId} on ${env.worker} · ${fitted.cpus} vCPU / ${fitted.memoryMb} MiB · network ${env.networkId}${seed ? " (seed environment)" : ""}`,
         { actor: seed ? "system" : "operator", host: env.worker },
       );
       return structuredClone(env);
@@ -2504,6 +3040,143 @@ export class Runtime {
   // -------------------------------------------------------------------------
   // Automation settings & alerts
   // -------------------------------------------------------------------------
+
+  /**
+   * Measures one real provision -> exec -> snapshot -> cleanup cycle against
+   * Virtax. In sandbox mode the numbers are fake-control-plane latency, not a
+   * physical microVM boot; the result is labelled accordingly and never
+   * presented as a live benchmark.
+   */
+  async runBenchmark(): Promise<BenchmarkResult> {
+    await this.ready();
+    if (!this.goldenPointId) throw new HttpError(503, "The golden snapshot is not ready yet");
+    const client = this.requireClient();
+    const worker = this.pickWorker(1, 1024);
+    if (!worker) throw new HttpError(409, "No Virtax worker has enough free capacity for a 1 vCPU / 1024 MiB benchmark");
+    const id = rid("bnc");
+    const started = Date.now();
+    const policy = getPolicy("strict");
+    let networkId: string | undefined;
+    let machineId: string | undefined;
+    let bootDiskId: string | undefined;
+    let pointId: string | undefined;
+    try {
+      const network = await client.network.create({
+        name: `nf-bench-${id.slice(4)}-net`,
+        labels: { "nexusforge.role": "benchmark" },
+      });
+      networkId = network.id;
+      const networkMs = Date.now() - started;
+
+      const point = await client.point.get(this.goldenPointId as PointId);
+      if (point.kind !== "oci") throw new Error("Golden point is not an OCI point");
+      const resume: OciResume = await client.image.point(point as OciPoint);
+      bootDiskId = resume.disk;
+      const device = client.machine.device.net({
+        name: "net0",
+        network: network.id,
+        egress: egressFor(policy) as Egress,
+      });
+      const created = await client.machine.create({
+        name: `nf-bench-${id.slice(4)}`,
+        from: resume,
+        devices: [device],
+        on: worker.name,
+        labels: { "nexusforge.role": "benchmark", "nexusforge.policy": policy.id },
+      });
+      const booted = await client.machine.until(created, "running");
+      const fitted = await this.fitShape(client, booted, 1, 1024);
+      machineId = fitted.machine.id;
+      bootDiskId = bootDiskIdOf(fitted.machine) ?? bootDiskId;
+      const provisionMs = Date.now() - started - networkMs;
+
+      const execStarted = Date.now();
+      const exec = await client.machine.exec(machineId as MachineId, ["/bin/sh", "-lc", 'echo "bench-ok $(uname -sm)"'], {
+        env: { NF_ENGINE: "general", NF_STEP_INDEX: "0", NF_STEP_DELAY_MS: "1" },
+        timeout: 60,
+      });
+      const execMs = Date.now() - execStarted;
+      const execOutput = new TextDecoder().decode(exec.output).trim();
+
+      const snapStarted = Date.now();
+      const snap = await client.machine.capture(
+        machineId as MachineId,
+        { name: `nf-bench-${id.slice(4)}-snap`, labels: { "nexusforge.role": "benchmark-snapshot" } },
+        { wait: true },
+      );
+      pointId = snap.id;
+      const snapshotMs = Date.now() - snapStarted;
+
+      const cleanStarted = Date.now();
+      await this.removeMachineAndBoot(machineId);
+      machineId = undefined;
+      await this.removePointSafe(pointId);
+      pointId = undefined;
+      await this.removeNetworkSafe(networkId);
+      networkId = undefined;
+      const cleanupMs = Date.now() - cleanStarted;
+      const cleaned = true;
+      const result: BenchmarkResult = {
+        id,
+        at: Date.now(),
+        mode: this.state.meta.mode,
+        worker: fitted.machine.on || worker.name,
+        cpus: fitted.cpus,
+        memoryMb: fitted.memoryMb,
+        networkMs,
+        provisionMs,
+        execMs,
+        snapshotMs,
+        cleanupMs,
+        totalMs: Date.now() - started,
+        execOutput,
+        cleaned,
+        note:
+          this.state.meta.mode === "sandbox"
+            ? "Sandbox timing: measures the in-process virtax/testing fake control plane, not a physical microVM boot. Configure VIRTAX_API + VIRTAX_API_KEY on a live cluster for real numbers."
+            : "Live cluster timing: network create, VM boot/resize, in-guest exec, snapshot capture and verified cleanup measured against Virtax.",
+      };
+      this.audit(
+        "system",
+        "success",
+        "Benchmark completed",
+        `${result.mode} · ${result.worker} · ${result.cpus} vCPU / ${result.memoryMb} MiB · provision ${result.provisionMs} ms · exec ${result.execMs} ms · snapshot ${result.snapshotMs} ms · cleanup ${result.cleanupMs} ms`,
+        { host: result.worker },
+      );
+      return result;
+    } catch (error) {
+      // Best-effort cleanup of any benchmark resources on failure.
+      if (machineId) {
+        try {
+          await this.removeMachineAndBoot(machineId);
+        } catch {
+          // ignore
+        }
+      }
+      if (pointId) {
+        try {
+          await this.removePointSafe(pointId);
+        } catch {
+          // ignore
+        }
+      }
+      if (!machineId && bootDiskId) {
+        try {
+          await this.removeDiskSafe(bootDiskId);
+        } catch {
+          // ignore
+        }
+      }
+      if (networkId) {
+        try {
+          await this.removeNetworkSafe(networkId);
+        } catch {
+          // ignore
+        }
+      }
+      throw error instanceof HttpError ? error : new HttpError(502, `Benchmark failed: ${errorMessage(error)}`);
+    }
+  }
 
   updateSettings(patch: Partial<Settings>): Settings {
     const previous = this.state.settings;

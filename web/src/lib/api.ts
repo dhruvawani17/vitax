@@ -1,5 +1,34 @@
 import type { AppState, Environment, StressRun, Template, Workload } from "./types";
 
+const TOKEN_KEY = "nexusforge_token";
+
+export function getAuthToken(): string {
+  try {
+    return window.localStorage.getItem(TOKEN_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function setAuthToken(token: string): void {
+  try {
+    if (token.trim()) window.localStorage.setItem(TOKEN_KEY, token.trim());
+    else window.localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    // localStorage unavailable (private mode); auth token simply is not persisted
+  }
+}
+
+export function authHeaders(): Record<string, string> {
+  const token = getAuthToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+}
+
+export function eventsUrl(): string {
+  const token = getAuthToken();
+  return token ? `/api/events?token=${encodeURIComponent(token)}` : "/api/events";
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   let response: Response;
   try {
@@ -7,6 +36,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       ...init,
       headers: {
         ...(init?.body ? { "Content-Type": "application/json" } : {}),
+        ...authHeaders(),
         ...(init?.headers ?? {}),
       },
     });

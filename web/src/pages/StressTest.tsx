@@ -511,7 +511,7 @@ export function StressTest() {
                   <SummaryTile
                     label="Avg cold start"
                     value={fmtMs(summary.avgStartupMs)}
-                    hint={`p50 ${fmtMs(summary.p50StartupMs)} · p95 ${fmtMs(summary.p95StartupMs)} · max ${fmtMs(summary.maxStartupMs)}`}
+                    hint={`p50 ${fmtMs(summary.p50StartupMs)} · p95 ${fmtMs(summary.p95StartupMs)} · max ${fmtMs(summary.maxStartupMs)}${run?.mode === "sandbox" ? " · sandbox fake control plane timing, not a physical boot" : ""}`}
                     icon={Rocket}
                     tone="text-sky-300"
                   />

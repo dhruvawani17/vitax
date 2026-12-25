@@ -310,7 +310,7 @@ export function Security() {
           <Panel>
             <PanelHeader
               icon={ScanLine}
-              title="Illustrative scan findings"
+              title="Scan findings"
               subtitle={
                 featuredShield
                   ? `${featuredShield.name} · ${featuredShield.summary}`
@@ -328,7 +328,9 @@ export function Security() {
                     <div className="flex flex-wrap items-center gap-2">
                       <span className={cn("chip border", SEVERITY_TONE[finding.severity])}>{finding.severity}</span>
                       <span className="min-w-0 flex-1 text-[12.5px] font-medium text-slate-100">{finding.title}</span>
-                      <span className="font-mono text-[10px] text-forge-faint">{finding.id}</span>
+                      <span className="font-mono text-[10px] text-forge-faint">
+                        {finding.id} · {finding.source === "guest-scan" ? "guest scanner" : "modeled (sandbox)"}
+                      </span>
                     </div>
                     <p className="mt-1.5 text-[11.5px] leading-relaxed text-forge-muted">{finding.detail}</p>
                   </div>
@@ -336,8 +338,10 @@ export function Security() {
               )}
               <p className="flex items-start gap-1.5 pt-1 text-[10.5px] leading-relaxed text-forge-faint">
                 <Info size={11} className="mt-0.5 shrink-0" />
-                Findings are deterministic, illustrative scanner output produced by the sandbox plan — not a real SAST/SBOM engine.
-                The isolation, egress, snapshot, destroy and restore steps around them are real Virtax SDK operations.
+                In live mode these findings are emitted by the in-guest scanner that inspects real workspace files (credential regexes,
+                unsafe code patterns, permissions and uid). It is a lightweight scanner, not a full SAST/CVE advisory engine. In sandbox
+                mode the same structured lines are modeled by virtax/testing and labelled "modeled (sandbox)". Isolation, snapshot, destroy
+                and restore steps are real Virtax SDK operations in both modes; egress enforcement is verified with an active guest probe.
               </p>
             </div>
           </Panel>
@@ -550,8 +554,8 @@ export function Security() {
                   <Info size={12} /> Modeled, simulated or not claimed
                 </div>
                 <ul className="list-disc space-y-1 pl-4">
-                  <li>Scan findings and "egress probes" are illustrative scripted output, not a real antivirus, SAST, SBOM or network probe suite.</li>
-                  <li>In sandbox mode, commands run in the official virtax/testing fake shell — nothing is really downloaded or compiled.</li>
+                  <li>Live-mode findings come from a lightweight in-guest file scanner (secrets patterns, unsafe code patterns, permissions, uid) plus an offline manifest inventory — not a full SAST/CVE advisory engine.</li>
+                  <li>In sandbox mode, guest commands and scan findings are modeled by the official virtax/testing fake shell — nothing is really downloaded, compiled or scanned.</li>
                   <li>Per-workload CPU and memory charts are modeled from allocations; no guest metrics agent is installed.</li>
                   <li>NexusForge does not claim microVM live migration or instant memory cloning; clones boot from snapshot points.</li>
                 </ul>

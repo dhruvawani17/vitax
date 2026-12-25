@@ -79,6 +79,8 @@ export interface Finding {
   severity: "critical" | "high" | "medium" | "low" | "info";
   title: string;
   detail: string;
+  /** Where the finding came from: real in-guest scanner output, or modeled sandbox output. */
+  source?: "guest-scan" | "modeled";
 }
 
 export interface WorkloadSecurity {
@@ -168,6 +170,14 @@ export interface Workload {
   stages: Stage[];
   findings?: Finding[];
   security?: WorkloadSecurity;
+  agent?: {
+    model: string;
+    iterations: number;
+    testsPassed?: number;
+    testsTotal?: number;
+    fallback: boolean;
+    ranInGuest?: boolean;
+  };
   origin: "seed" | "user" | "stress";
 }
 
@@ -405,6 +415,24 @@ export interface StressRun {
 
 export interface ClusterGolden {
   template?: Template;
+}
+
+export interface BenchmarkResult {
+  id: string;
+  at: number;
+  mode: "sandbox" | "live";
+  worker: string;
+  cpus: number;
+  memoryMb: number;
+  networkMs: number;
+  provisionMs: number;
+  execMs: number;
+  snapshotMs: number;
+  cleanupMs: number;
+  totalMs: number;
+  execOutput: string;
+  cleaned: boolean;
+  note: string;
 }
 
 export interface AppState {

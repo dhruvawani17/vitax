@@ -79,6 +79,7 @@ export interface Finding {
   severity: "critical" | "high" | "medium" | "low" | "info";
   title: string;
   detail: string;
+  source?: "guest-scan" | "modeled";
 }
 
 export interface WorkloadSecurity {
@@ -168,6 +169,14 @@ export interface Workload {
   stages: Stage[];
   findings?: Finding[];
   security?: WorkloadSecurity;
+  agent?: {
+    model: string;
+    iterations: number;
+    testsPassed?: number;
+    testsTotal?: number;
+    fallback: boolean;
+    ranInGuest?: boolean;
+  };
   origin: "seed" | "user" | "stress";
 }
 
@@ -408,6 +417,7 @@ export interface ClusterGolden {
 }
 
 export interface AppState {
+  auth?: { enabled: boolean; role: "viewer" | "operator" | "admin" | null; user: string | null };
   meta: Meta;
   cluster: ClusterInfo;
   hosts: Host[];

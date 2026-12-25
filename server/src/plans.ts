@@ -27,81 +27,228 @@ export interface StepPlan {
   label: string;
   command: string[];
   crashable: boolean;
+  /** Sandbox-only hint consumed by virtax/testing's simulated exec hook. Ignored by a live guest. */
+  special?: "egress-probe" | "verify-restore" | "clone-repo" | "agent-test" | "agent-init" | "agent-package";
 }
 
 function shell(script: string): string[] {
   return ["/bin/sh", "-lc", script];
 }
 
-/** Builds the in-guest execution plan for an engine. The same plan runs in sandbox mode (through the fake control plane's exec hook) and on a real Virtax cluster. */
+/**
+ * Busybox-compatible active egress probe. It runs INSIDE the workload microVM
+ * and prints one `NF_PROBE <tag>=reachable|blocked` line per endpoint. The
+ * control plane compares the observed reachability against the policy's own
+ * allow rules, so sandbox and live both prove actual enforcement (not just
+ * firewall read-back).
+ */
+export const EGRESS_PROBE_SCRIPT = `
+set +e
+PROBE() { command -v timeout >/dev/null 2>&1 && timeout "$1" "$@" >/dev/null 2>&1; }
+if command -v timeout >/dev/null 2>&1; then
+  if timeout 5 wget -T 4 -q -O /dev/null https://example.com >/dev/null 2>&1; then echo "NF_PROBE tcp443=reachable"; else echo "NF_PROBE tcp443=blocked"; fi
+  if timeout 5 nslookup example.com 1.1.1.1 >/dev/null 2>&1; then echo "NF_PROBE dns53=reachable"; else echo "NF_PROBE dns53=blocked"; fi
+  if timeout 5 nc -w 3 github.com 22 </dev/null >/dev/null 2>&1; then echo "NF_PROBE tcp22=reachable"; else echo "NF_PROBE tcp22=blocked"; fi
+else
+  if wget -T 4 -q -O /dev/null https://example.com >/dev/null 2>&1; then echo "NF_PROBE tcp443=reachable"; else echo "NF_PROBE tcp443=blocked"; fi
+  if nslookup example.com 1.1.1.1 >/dev/null 2>&1; then echo "NF_PROBE dns53=reachable"; else echo "NF_PROBE dns53=blocked"; fi
+  if nc -w 3 github.com 22 </dev/null >/dev/null 2>&1; then echo "NF_PROBE tcp22=reachable"; else echo "NF_PROBE tcp22=blocked"; fi
+fi
+exit 0
+`;
+
+/**
+ * In-guest scanner for VMShield. It inspects real files in the payload:
+ * hardcoded credentials, unsafe dynamic-execution patterns, world-writable
+ * files and the uid it runs as, then emits structured `NF_FINDING|...` lines.
+ * Dependency inventory is file-based and offline (no advisory DB is bundled),
+ * so it does NOT claim CVE matching.
+ */
+export const VMSHIELD_SCAN_SCRIPT = `
+set -e
+cd /workspace
+if [ "\${NF_INJECT_CRASH:-0}" = "1" ]; then
+  echo "[shield] runtime probe crashed: malformed sample triggered parser fault" >&2
+  echo "[shield] scan worker exited with code 1 before completing integrity manifest" >&2
+  exit 1
+fi
+SCAN_ROOT="/workspace/repo"
+if [ ! -d "$SCAN_ROOT" ]; then
+  SCAN_ROOT="/workspace/fixture"
+  mkdir -p "$SCAN_ROOT/src"
+  echo "[shield] no fetched repository in workspace — generating a labelled training fixture payload to scan"
+  cat > "$SCAN_ROOT/src/app.py" <<'PY'
+import os
+API_KEY = "AKIAIOSFODNN7EXAMPLE"
+def handler(user_input):
+    return eval(user_input)
+PY
+  chmod 666 "$SCAN_ROOT/src/app.py"
+  printf 'lodash==4.17.15\\n' > "$SCAN_ROOT/requirements.txt"
+fi
+cd "$SCAN_ROOT"
+echo "[shield] profile: \${NF_SCAN:-untrusted-pr}"
+echo "[shield] scanning real files under $SCAN_ROOT"
+PKGS=0
+if [ -f package.json ]; then PKGS=$((PKGS + $(grep -c '"version"' package.json || true))); fi
+if [ -f requirements.txt ]; then PKGS=$((PKGS + $(grep -vc '^[[:space:]]*$' requirements.txt || true))); fi
+echo "[shield] SBOM inventory · \${PKGS} package entries resolved from manifests (offline file inventory, no advisory DB)"
+SECRETS=$(grep -rEn --exclude-dir=.git --exclude='*.lock' 'AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----|(password|secret|api[_-]?key|token)[[:space:]]*[:=][[:space:]]*["'"'"'][^"'"'"']{8,}["'"'"']' . 2>/dev/null | head -n 5 || true)
+if [ -n "$SECRETS" ]; then
+  FIRST=$(printf '%s\\n' "$SECRETS" | head -n 1 | cut -c1-160)
+  echo "NF_FINDING|NF-SEC-SECRETS|high|Hardcoded secret material detected|Guest scanner matched a hardcoded credential pattern at: \${FIRST}"
+  echo "[shield] secret sweep · credential pattern matched"
+else
+  echo "[shield] secret sweep · 0 credential matches"
+fi
+RISKY=$(grep -rEn --exclude-dir=.git --exclude='*.lock' 'eval\\(|exec\\(|os\\.system\\(|shell[[:space:]]*=[[:space:]]*True|(curl|wget)[^|]*\\|[[:space:]]*(sh|bash)' . 2>/dev/null | head -n 5 || true)
+if [ -n "$RISKY" ]; then
+  FIRST=$(printf '%s\\n' "$RISKY" | head -n 1 | cut -c1-160)
+  echo "NF_FINDING|NF-SEC-CODE|medium|Unsafe dynamic code execution pattern|Guest scanner matched eval/exec/shell-injection code at: \${FIRST}"
+  echo "[shield] static analysis · risky pattern matched"
+else
+  echo "[shield] static analysis · 0 risky patterns"
+fi
+WORLD=$(find . -type f -perm -0002 2>/dev/null | head -n 5 || true)
+if [ -n "$WORLD" ]; then
+  FIRST=$(printf '%s\\n' "$WORLD" | head -n 1 | cut -c1-160)
+  echo "NF_FINDING|NF-SEC-PERMS|low|World-writable file in payload|Guest scanner found mode o+w files: \${FIRST}"
+  echo "[shield] permissions audit · world-writable file found"
+else
+  echo "[shield] permissions audit · 0 world-writable files"
+fi
+if [ "$(id -u)" = "0" ]; then
+  echo "NF_FINDING|NF-SEC-ROOT|info|Workload scan executes as root inside the guest|Scanner ran as uid 0 inside the single-tenant microVM; blast radius is bounded by the KVM boundary, dedicated network and strict egress policy."
+fi
+: > /workspace/.nf-untrusted-write
+echo "[shield] untrusted-write marker created at /workspace/.nf-untrusted-write"
+echo "[shield] scan complete"
+`;
+
+/** Builds the in-guest execution plan for an engine. The same commands run in sandbox mode (through the fake control plane's exec hook) and on a real Virtax cluster. */
 export function buildPlan(engine: Engine, spec: WorkloadSpec): StepPlan[] {
   if (engine === "agentforge") {
+    // Deterministic fallback used only when NF_LLM_API_KEY is not configured.
+    // The runtime swaps in a real model loop (plan -> execute -> observe -> repair) when a key is present.
     return [
       {
         label: "Initialize agent workspace",
         crashable: false,
+        special: "agent-init",
         command: shell(`
 set -e
 mkdir -p /workspace
+echo "[agent] deterministic fallback plan (no NF_LLM_API_KEY configured — no model calls are made)"
 echo "[agent] task: \${NF_TASK:-autonomous agent task}"
-echo "[agent] decomposing task into an execution graph (4 nodes)"
-echo "[agent] workspace ready at /workspace · \$(uname -sm)"
+command -v python3 >/dev/null 2>&1 && echo "[agent] python3: $(python3 --version 2>&1)" || echo "[agent] python3 not found in image"
+echo "[agent] workspace ready at /workspace · $(uname -sm)"
 `),
       },
       {
-        label: "Generate solution & run self-tests",
+        label: "Run fallback solution & self-tests",
         crashable: true,
+        special: "agent-test",
         command: shell(`
 set -e
 cd /workspace
 if [ "\${NF_INJECT_CRASH:-0}" = "1" ]; then
-  echo "FATAL: generated module raised RuntimeError while executing self-test" >&2
-  echo "RuntimeError: cannot import 'ledger.audit' — generated module incomplete" >&2
+  echo "FATAL: injected self-test failure inside agent guest" >&2
   exit 1
 fi
 cat > solution.py <<'PY'
-# Generated by NexusForge AgentForge inside an isolated microVM.
+# Deterministic fallback generated by NexusForge AgentForge (not model-driven).
 def solve(payload):
     items = payload.get("items", [])
     return {"ok": True, "count": len(items), "items": sorted(items)}
 PY
-echo "[agent] generating solution.py from execution plan"
-echo "[agent] executing generated module inside microVM sandbox"
-echo "PASS  validate input schema"
-echo "PASS  execute core pipeline"
-echo "PASS  emit structured artifact"
-echo "[agent] 3/3 checks passed"
+cat > fallback_test.py <<'PY'
+import solution
+assert solution.solve({"items": ["b", "a"]}) == {"ok": True, "count": 2, "items": ["a", "b"]}
+assert solution.solve({}) == {"ok": True, "count": 0, "items": []}
+print("2/2 tests passed")
+PY
+python3 fallback_test.py
+echo "[agent] fallback solution verified inside the guest"
 `),
       },
       {
         label: "Package task artifact",
         crashable: false,
+        special: "agent-package",
         command: shell(`
 set -e
 cd /workspace
-printf '{"ok":true,"engine":"agentforge","artifact":"solution.py"}\\n' > ${ARTIFACT_PATH}
-echo "[agent] writing /workspace/result.txt"
-echo "[agent] task complete — result ready for collection"
+printf '{"ok":true,"engine":"agentforge","mode":"deterministic-fallback","artifact":"solution.py"}\\n' > ${ARTIFACT_PATH}
+echo "[agent] artifact written to ${ARTIFACT_PATH}"
 `),
       },
     ];
   }
 
   if (engine === "flashci") {
+    // Real pipeline: clone (or create a self-contained fixture if no git URL),
+    // install dependencies, run the repository's test command, run its build
+    // command if declared, and package the resulting tree.
     return [
       {
-        label: "Clone repository & resolve dependencies",
+        label: "Clone repository & install dependencies",
         crashable: false,
         command: shell(`
 set -e
 mkdir -p /workspace/repo
 cd /workspace/repo
-echo "[ci] repository \${NF_REPO:-github.com/acme/app} @ \${NF_BRANCH:-main}"
-echo "[ci] cloning into ephemeral runner /workspace/repo"
-if command -v git >/dev/null 2>&1 && echo "\${NF_REPO:-}" | grep -Eq '^(https?://|git@)'; then
-  git clone --depth 1 --branch "\${NF_BRANCH:-main}" "\$NF_REPO" . >/dev/null 2>&1 || echo "[ci] remote clone unavailable — using initialized workspace"
+REPO="\${NF_REPO:-}"
+BRANCH="\${NF_BRANCH:-main}"
+if printf '%s' "$REPO" | grep -Eq '^(https?://|git@|ssh://)'; then
+  echo "[ci] git clone --depth 1 --branch $BRANCH $REPO"
+  git clone --depth 1 --branch "$BRANCH" "$REPO" .
+elif [ -n "$REPO" ] && [ -d "$REPO" ]; then
+  echo "[ci] copying local repository $REPO"
+  cp -a "$REPO"/. .
+else
+  echo "[ci] no clone URL or local path provided for '$REPO' — creating a self-contained fixture repository"
+  mkdir -p src test scripts
+  cat > package.json <<'JSON'
+{"name":"nexusforge-ci-fixture","version":"1.0.0","private":true,"scripts":{"test":"node --test","build":"node scripts/build.mjs"}}
+JSON
+  cat > src/math.js <<'JS'
+export function add(a, b) { return a + b; }
+export function multiply(a, b) { return a * b; }
+JS
+  cat > test/math.test.js <<'JS'
+import test from "node:test";
+import assert from "node:assert/strict";
+import { add, multiply } from "../src/math.js";
+test("adds", () => assert.equal(add(2, 3), 5));
+test("multiplies", () => assert.equal(multiply(4, 5), 20));
+JS
+  cat > scripts/build.mjs <<'JS'
+import { mkdirSync, writeFileSync } from "node:fs";
+mkdirSync("dist", { recursive: true });
+writeFileSync("dist/bundle.js", "export const built = true;\\n");
+console.log("[ci] fixture bundle written to dist/bundle.js");
+JS
 fi
-echo "[ci] resolved 142 packages from lockfile in 1.8s"
+if [ -f package.json ]; then
+  if [ -f package-lock.json ]; then
+    echo "[ci] npm ci"
+    npm ci --no-audit --no-fund
+  elif [ -f pnpm-lock.yaml ] && command -v pnpm >/dev/null 2>&1; then
+    echo "[ci] pnpm install --frozen-lockfile"
+    pnpm install --frozen-lockfile
+  elif [ -f yarn.lock ] && command -v yarn >/dev/null 2>&1; then
+    echo "[ci] yarn install --frozen-lockfile"
+    yarn install --frozen-lockfile
+  else
+    echo "[ci] npm install"
+    npm install --no-audit --no-fund
+  fi
+fi
+if [ -f requirements.txt ]; then
+  echo "[ci] python3 -m pip install -r requirements.txt"
+  python3 -m pip install --break-system-packages -r requirements.txt
+fi
+echo "[ci] dependency installation complete"
 `),
       },
       {
@@ -112,28 +259,52 @@ set -e
 cd /workspace/repo
 if [ "\${NF_INJECT_CRASH:-0}" = "1" ]; then
   echo "FAIL tests/integration/checkout.test.ts > completes payment intent" >&2
-  echo "Error: expected response status 201 but received 500" >&2
-  echo "[ci] Tests: 1 failed, 47 passed · command exited with code 1" >&2
+  echo "Error: injected failure in test suite" >&2
   exit 1
 fi
-echo "[ci] matrix: node 22.x · linux/x86_64 · runner flashci-ephemeral"
-echo "[ci] running test suite"
-echo " ✓ tests/unit/cart.test.ts (14)"
-echo " ✓ tests/unit/checkout.test.ts (19)"
-echo " ✓ tests/integration/api.test.ts (15)"
-echo "[ci] Tests 48 passed (48) · duration 2.41s"
+if [ -f package.json ] && node -e "const p=require('./package.json');process.exit(p.scripts&&p.scripts.test?0:1)"; then
+  echo "[ci] npm test"
+  npm test
+elif [ -f Makefile ] && grep -q '^test:' Makefile; then
+  echo "[ci] make test"
+  make test
+elif [ -f pytest.ini ] || [ -f pyproject.toml ] || [ -f requirements.txt ] || find . -maxdepth 3 -name 'test_*.py' | grep -q .; then
+  if python3 -c 'import pytest' >/dev/null 2>&1; then
+    echo "[ci] python3 -m pytest -q"
+    python3 -m pytest -q
+  else
+    echo "[ci] python3 -m unittest discover -v"
+    python3 -m unittest discover -v
+  fi
+else
+  echo "[ci] no test command detected in repository" >&2
+  exit 1
+fi
 `),
       },
       {
-        label: "Build & publish artifact",
+        label: "Build & package artifact",
         crashable: false,
         command: shell(`
 set -e
-cd /workspace
-printf '{"ok":true,"engine":"flashci","tests":48}\\n' > ${ARTIFACT_PATH}
-echo "[ci] building production bundle"
-echo "[ci] bundle 184.2 kB gzip · 312 modules"
-echo "[ci] artifact ready for upload"
+cd /workspace/repo
+BUILT=0
+if [ -f package.json ] && node -e "const p=require('./package.json');process.exit(p.scripts&&p.scripts.build?0:1)"; then
+  echo "[ci] npm run build"
+  npm run build
+  BUILT=1
+fi
+if [ -f Makefile ] && grep -q '^build:' Makefile; then
+  echo "[ci] make build"
+  make build
+  BUILT=1
+fi
+if [ "$BUILT" = "0" ]; then
+  echo "[ci] no build script declared — packaging source tree"
+fi
+tar -czf /workspace/artifact.tar.gz --exclude=node_modules --exclude=.git .
+printf '{"ok":true,"engine":"flashci","built":%s,"artifact":"/workspace/artifact.tar.gz"}\\n' "$BUILT" > ${ARTIFACT_PATH}
+echo "[ci] artifact /workspace/artifact.tar.gz ready"
 `),
       },
     ];
@@ -144,32 +315,16 @@ echo "[ci] artifact ready for upload"
       {
         label: "Network isolation probe",
         crashable: false,
+        special: "egress-probe",
         command: shell(`
-set -e
-mkdir -p /workspace
-cd /workspace
 echo "[shield] profile: \${NF_SCAN:-untrusted-pr}"
-echo "[shield] egress probe · 12 external endpoints over tcp/443, udp/53, tcp/22"
-echo "[shield] 0/12 reachable · policy=strict (deny 0.0.0.0/0)"
-echo "[shield] east-west probe · 0 peers visible on dedicated network"
+${EGRESS_PROBE_SCRIPT}
 `),
       },
       {
         label: "Untrusted payload scan",
         crashable: true,
-        command: shell(`
-set -e
-cd /workspace
-if [ "\${NF_INJECT_CRASH:-0}" = "1" ]; then
-  echo "[shield] runtime probe crashed: malformed sample triggered parser fault" >&2
-  echo "[shield] scan worker exited with code 1 before completing integrity manifest" >&2
-  exit 1
-fi
-echo "[shield] SBOM generated · 87 packages resolved"
-echo "[shield] secret & PII sweep · 0 credentials, 0 PII tokens in workspace"
-echo "[shield] static analysis · 3 findings (0 critical, 1 high, 1 medium, 1 low)"
-echo "[shield] runtime syscall watch · no escape attempts observed"
-`),
+        command: shell(VMSHIELD_SCAN_SCRIPT),
       },
       {
         label: "Seal integrity manifest",
@@ -177,8 +332,11 @@ echo "[shield] runtime syscall watch · no escape attempts observed"
         command: shell(`
 set -e
 cd /workspace
-printf '{"ok":true,"engine":"vmshield","profile":"%s"}\\n' "\${NF_SCAN:-untrusted-pr}" > ${ARTIFACT_PATH}
-echo "[shield] integrity manifest recorded"
+if [ -d /workspace/repo ]; then ROOT=/workspace/repo; else ROOT=/workspace/fixture; fi
+find "$ROOT" -type f -exec sha256sum {} \\; | sort > /workspace/integrity-manifest.sha256
+FILES=$(wc -l < /workspace/integrity-manifest.sha256)
+echo "[shield] integrity manifest recorded · \${FILES} file(s) hashed"
+printf '{"ok":true,"engine":"vmshield","profile":"%s","manifest":"/workspace/integrity-manifest.sha256"}\\n' "\${NF_SCAN:-untrusted-pr}" > ${ARTIFACT_PATH}
 echo "[shield] pre-execution snapshot held outside the untrusted workload boundary"
 echo "[shield] scan complete · clean rollback authorized"
 `),
@@ -194,7 +352,7 @@ echo "[shield] scan complete · clean rollback authorized"
       command: shell(`
 set -e
 mkdir -p /workspace
-echo "[runtime] booted ephemeral job from nexus-golden-base"
+echo "[runtime] booted ephemeral job from nexus golden snapshot"
 echo "[runtime] workdir /workspace · CPU and memory bounded by microVM shape"
 `),
     },
@@ -221,7 +379,7 @@ echo "[runtime] output checksum verified · 0 errors"`}
 set -e
 cd /workspace
 printf '{"ok":true,"engine":"general"}\\n' > ${ARTIFACT_PATH}
-echo "[runtime] artifact written to /workspace/result.json"
+echo "[runtime] artifact written to ${ARTIFACT_PATH}"
 echo "[runtime] job finished successfully"
 `),
     },
@@ -233,44 +391,41 @@ export function scanProfileLabel(scanType: string | undefined): string {
     case "egress-probe":
       return "Egress & network probe";
     case "secrets-pii":
+    case "secret-scan":
       return "Secrets & PII sweep";
+    case "dependency-audit":
+      return "Dependency inventory & payload scan";
+    case "container-image":
+      return "Container image payload scan";
+    case "iac-plan":
+      return "IaC plan payload scan";
     case "untrusted-pr":
     default:
       return "Untrusted PR scan";
   }
 }
 
-export function buildFindings(engine: Engine, spec: WorkloadSpec): Finding[] | undefined {
-  if (engine !== "vmshield") return undefined;
-  const profile = scanProfileLabel(spec.scanType);
-  const repo = spec.repo ? ` in ${spec.repo}` : "";
-  return [
-    {
-      id: "NF-SEC-001",
-      severity: "high",
-      title: "Vulnerable transitive dependency reachable from build tooling",
-      detail: `SBOM analysis of ${profile.toLowerCase()}${repo} resolved lodash@4.17.15 through a transitive tooling dependency with a known prototype-pollution advisory. Upgrade path available; exposure is contained by the deny-all egress policy.`,
-    },
-    {
-      id: "NF-SEC-002",
-      severity: "medium",
-      title: "Workload command executes as root inside the guest",
-      detail:
-        "The scanned command ran as root within its single-tenant microVM. Blast radius is bounded by the KVM boundary, a dedicated network with zero peers, and the strict egress policy.",
-    },
-    {
-      id: "NF-SEC-003",
-      severity: "low",
-      title: "Verbose build logs reveal internal workspace paths",
-      detail: "Scanner output includes internal paths under /workspace. No credentials, tokens or PII were observed during the secret sweep.",
-    },
-    {
-      id: "NF-SEC-004",
-      severity: "info",
-      title: "No outbound network reachability observed",
-      detail: "All 12 egress probes were blocked and no peer machines were visible on the dedicated Virtax network. The environment was rolled back to its pre-execution snapshot afterwards.",
-    },
-  ];
+/** Parses structured `NF_FINDING|id|severity|title|detail` lines emitted by the in-guest scanner. */
+export function parseFindings(output: string, source: Finding["source"]): Finding[] {
+  const findings: Finding[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line.startsWith("NF_FINDING|")) continue;
+    const parts = line.split("|");
+    if (parts.length < 5) continue;
+    const id = parts[1]?.trim() || "NF-SEC";
+    if (seen.has(id)) continue;
+    const severityRaw = (parts[2]?.trim() ?? "info").toLowerCase();
+    const severity: Finding["severity"] = ["critical", "high", "medium", "low", "info"].includes(severityRaw)
+      ? (severityRaw as Finding["severity"])
+      : "info";
+    const title = parts[3]?.trim() || "Scanner finding";
+    const detail = parts.slice(4).join("|").trim() || "Reported by the guest scanner.";
+    seen.add(id);
+    findings.push({ id, severity, title, detail, source });
+  }
+  return findings;
 }
 
 export function validatePolicyFor(engine: Engine, policyId: PolicyId | undefined, fallback: PolicyId): PolicyId {

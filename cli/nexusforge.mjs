@@ -42,6 +42,11 @@ function parseArgs(list) {
 
 const { positional, flags } = parseArgs(argv.slice(1));
 const asJson = Boolean(flags.json);
+const TOKEN =
+  (typeof flags.token === "string" ? flags.token : "") ||
+  process.env.NEXUSFORGE_TOKEN ||
+  process.env.NF_API_TOKEN ||
+  "";
 
 function out(line = "") {
   process.stdout.write(`${line}\n`);
@@ -100,6 +105,7 @@ async function request(path, init = {}) {
       ...init,
       headers: {
         ...(init.body ? { "Content-Type": "application/json" } : {}),
+        ...(TOKEN ? { Authorization: `Bearer ${TOKEN}` } : {}),
         ...(init.headers ?? {}),
       },
     });
@@ -129,6 +135,7 @@ function usage() {
   out("");
   out(`${c.bold}USAGE${c.reset}`);
   out("  node cli/nexusforge.mjs <command> [options]");
+  out(`  ${c.dim}Auth: set NEXUSFORGE_TOKEN (or --token <token>) when NF_AUTH_TOKENS / NF_API_TOKEN is configured${c.reset}`);
   out("");
   out(`${c.bold}COMMANDS${c.reset}`);
   out(`  ${c.teal}stress${c.reset} [--timeout 180] [--json]`);
@@ -155,6 +162,10 @@ function usage() {
   out(`  ${c.teal}migrate${c.reset} <environment-id|name> [--to <worker>] [--json]`);
   out("      Live-migrate a running environment's microVM to another worker via Virtax machine.move,");
   out("      then verify the new placement with machine.get. Without --to, picks the least-loaded worker.");
+  out("");
+  out(`  ${c.teal}benchmark${c.reset} [--json]`);
+  out("      Measure one provision → resize/verify → exec → snapshot → cleanup cycle against Virtax.");
+  out("      Sandbox numbers come from virtax/testing (not physical boots); live mode reports real timings.");
   out("");
   out(`  ${c.teal}status${c.reset} [--json]`);
   out("      Control-plane posture, capacity, workload counts and latest stress run.");
@@ -438,6 +449,23 @@ async function cmdSubmit() {
   if (workload.status !== "completed") process.exitCode = 1;
 }
 
+async function cmdBenchmark() {
+  const { benchmark } = await request("/api/benchmark", { method: "POST" });
+  if (asJson) {
+    out(JSON.stringify(benchmark, null, 2));
+    return;
+  }
+  out(`${c.bold}NexusForge benchmark${c.reset} ${c.dim}· ${benchmark.mode} · ${benchmark.worker} · ${benchmark.cpus} vCPU / ${benchmark.memoryMb} MiB${c.reset}`);
+  out(`  network create   ${padLeft(fmtMs(benchmark.networkMs), 10)}`);
+  out(`  VM boot + resize ${padLeft(fmtMs(benchmark.provisionMs), 10)}`);
+  out(`  guest exec       ${padLeft(fmtMs(benchmark.execMs), 10)}   ${c.dim}${benchmark.execOutput}${c.reset}`);
+  out(`  snapshot capture ${padLeft(fmtMs(benchmark.snapshotMs), 10)}`);
+  out(`  verified cleanup ${padLeft(fmtMs(benchmark.cleanupMs), 10)}`);
+  out(`  total            ${padLeft(fmtMs(benchmark.totalMs), 10)}   ${c.dim}cleaned=${benchmark.cleaned}${c.reset}`);
+  out("");
+  out(`${c.yellow}${benchmark.note}${c.reset}`);
+}
+
 async function main() {
   switch (command) {
     case "stress":
@@ -457,6 +485,10 @@ async function main() {
       break;
     case "migrate":
       await cmdMigrate();
+      break;
+    case "benchmark":
+    case "bench":
+      await cmdBenchmark();
       break;
     case "help":
     case "--help":
