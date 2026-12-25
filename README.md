@@ -17,10 +17,11 @@ Four engines share one control plane:
 
 ## Quickstart
 
-Requirements: Node.js 20+ (developed on v24), pnpm 9+ (developed on 11.20). No Docker, no database server, no Virtax account needed for the default demo.
+Requirements: Node.js 20+ (developed on v24; the Virtax SDK itself needs Node 22+), pnpm 9+ (developed on 11.20). No Docker, no database server, and no Virtax cluster are needed for the explicit local sandbox demo (macOS or Linux workstation is fine).
 
 ```bash
 pnpm install
+cp .env.example .env        # NF_MODE=sandbox for the local demo; edit for live
 
 # Development: API on :8787 + Vite dashboard on :5173 (proxies /api and /metrics)
 pnpm dev
@@ -32,7 +33,7 @@ pnpm start
 
 Open <http://localhost:5173> in dev, or <http://localhost:8787> after `pnpm build && pnpm start`.
 
-On first boot NexusForge runs in **Sandbox mode** using the official `virtax/testing` fake control plane in-process. It builds the golden snapshot from the `NF_BASE_IMAGE` OCI image, pins it across workers, and seeds a persistent `dev-sandbox` environment plus four demo workloads. This takes a few seconds; the dashboard shows an initialization banner until it is ready.
+`NF_MODE` is **required** and has no implicit default. With `NF_MODE=sandbox`, NexusForge runs the official `virtax/testing` fake control plane in-process; guest execution and timings are simulated and labelled as such. It builds the golden snapshot from the `NF_BASE_IMAGE` OCI image, pins it across workers, and seeds a persistent `dev-sandbox` environment plus four demo workloads. Live results are never produced from sandbox mode.
 
 To run the signature proof from a terminal:
 
@@ -42,16 +43,30 @@ pnpm cli stress
 
 Or press **Run 20-workload stress test** on the Overview or Stress Test page.
 
-### Pointing at a live Virtax cluster
+### Running against a live Virtax cluster (strict live mode)
 
-Copy `.env.example` to `.env` and set:
+Live mode is **fail-closed**: set `NF_MODE=live` plus `VIRTAX_API` and `VIRTAX_API_KEY`, and NexusForge refuses to start (non-zero exit, no HTTP listener) if the mode is missing, credentials are missing, or the cluster cannot be reached. It never silently falls back to sandbox mode. `/api/health` reports `ok: false` (HTTP 503 on error) if initialization fails.
+
+1. **Server requirements (official Virtax install requirements):** a Linux host (Debian/Fedora/RHEL-family, x86-64 or arm64) with systemd, glibc ≥ 2.34, kernel ≥ 6.17, `/dev/kvm`, SSH access with passwordless sudo, and enough disk for the boot image and snapshot pool. A macOS workstation cannot host a cluster; it only runs the `vx` client and NexusForge. Cloud VMs need nested/bare-metal virtualization. Multi-node clusters additionally need an NVMe-oF target and an S3-compatible pool; worker nodes build the `virtax_host.ko` DKMS module. Required ports: control API 7400, console 7480, ingress public range (commonly 30000–32767), DNS 53/80/443 if used. Full provisioning steps are in `docs/LIVE_VERIFICATION.md` (which mirrors the official `virtax-install` one-server flow).
+2. **Install/verify the official client:** `curl -fsSL https://storage.googleapis.com/virtax-releases/install-vx.sh | sh`, then `vx version` and `jq --version`. Export `VIRTAX_API` (bare control-node address/DNS name on port 7400, or an `https://api.example.com` TLS ingress name) and `VIRTAX_API_KEY` from `.virtax-state/api-key` or `vx key create`. For a self-signed cluster CA, set `NODE_EXTRA_CA_CERTS=/path/to/ca.pem`.
+3. **Configure NexusForge** in `.env` (never commit it):
 
 ```bash
-VIRTAX_API=https://your-virtax-endpoint
-VIRTAX_API_KEY=your-api-key
+NF_MODE=live
+VIRTAX_API=10.0.0.10                 # or https://api.example.com
+VIRTAX_API_KEY=...                   # operator API key, never printed/logged
+NF_SEED=false
+PORT=8787
+NF_AUTH_TOKENS=<long-random-token>:admin:dhruva
+NF_LLM_API_KEY=...                   # optional, for the real AgentForge model loop
+NF_LLM_BASE_URL=https://api.openai.com/v1
+NF_LLM_MODEL=gpt-4o-mini
+NF_LLM_MAX_ITERATIONS=3
 ```
 
-NexusForge then calls `connect({ endpoint, apiKey })` instead of the in-process fake control plane. Every orchestration step is the same SDK code path, including `machine.resize` to the requested vCPU/RAM shape with `machine.get` read-back verification and the active in-guest egress probe. **Live mode has not been exercised in this repository's test environment (no credentials were available), so treat it as the production target, not a verified deployment.** See [What is real, modeled, and illustrative](#what-is-real-modeled-and-illustrative).
+4. **Start and verify:** `pnpm build && pnpm start`, then run `scripts/verify-live.sh` with `NEXUSFORGE_TOKEN` set to your admin token. It checks `/api/health` is `mode=live, status=ready`, submits a real workload, requires a real guest `uname`/`/proc/meminfo` output, verifies isolation/egress checks and cleanup, runs a measured benchmark, and fails on any sandbox fallback. See [LIVE_VERIFICATION.md](LIVE_VERIFICATION.md) for the full phase-by-phase live procedure and [BENCHMARKS.md](BENCHMARKS.md) for real-cluster timing methodology.
+
+**Status in this repository:** live mode has **not** been exercised here because no Linux server/SSH access and no Virtax/LLM credentials were available in this environment (see [LIVE_VERIFICATION.md](LIVE_VERIFICATION.md)). The strict fail-closed behavior, configuration validation, and sandbox demo are locally tested; live cluster results are pending real credentials.
 
 Optional configuration for genuine agent execution and API security is documented under [Configuration](#configuration): `NF_LLM_API_KEY` enables the real model loop, and `NF_AUTH_TOKENS` / `NF_API_TOKEN` enable token auth + RBAC (`viewer` / `operator` / `admin`).
 
@@ -94,7 +109,7 @@ avg cold start ~150 ms · p95 ~180 ms · failure recovered in ~120 ms · 5/5 rol
 
 ### Benchmark
 
-`POST /api/benchmark` (or `pnpm cli benchmark`) runs one measured cycle: create a dedicated network, cold-start a 1 vCPU / 1024 MiB microVM from the golden point, verify its shape via `machine.resize`/`machine.get`, execute a command in the guest, capture a snapshot, then remove the machine, snapshot and network and report per-phase and total wall-clock milliseconds. The result carries `mode: "sandbox" | "live"` and an explicit note: sandbox timings measure the in-process `virtax/testing` fake control plane, not physical microVM boots.
+`POST /api/benchmark` (or `pnpm cli benchmark`) runs one measured cycle: create a dedicated network, cold-start a 1 vCPU / 1024 MiB microVM from the golden point, verify its shape via `machine.resize`/`machine.get`, execute a command in the guest, capture a snapshot, then remove the machine, snapshot and network, verify absence via `get` calls, and report per-phase and total wall-clock milliseconds. The result carries `mode: "sandbox" | "live"` and an explicit note: sandbox timings measure the in-process `virtax/testing` fake control plane, not physical microVM boots. For live concurrency scaling (1/2/5/10/20 workloads with capacity checks and p50/p95), run `node scripts/benchmark-live.mjs 1 2 5 10 20`; see [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Architecture
 
@@ -156,8 +171,11 @@ web/                    React 19 + Vite + Tailwind v4 dashboard
   src/components/       Shell, shared UI primitives, New Workload modal, Workload drawer
   src/state/store.tsx   SSE-backed reducer store, toasts, global modals
 cli/nexusforge.mjs      Zero-dependency CLI (stress, submit, workloads, status, metrics, migrate, benchmark)
+scripts/                Fail-closed mode tests, sandbox smoke test, live verification + live benchmark drivers
 ops/                    Prometheus scrape config + alerting rules
 docs/                   Screenshots
+LIVE_VERIFICATION.md    Live-cluster runbook, blockers, recovery/isolation checks, 3-minute demo
+BENCHMARKS.md           Live benchmark methodology, required tables, honesty rules
 ```
 
 ## The dashboard
@@ -188,9 +206,9 @@ The dashboard uses a glassy dark bento layout over a warm ambient backdrop: a fl
 
 ## What is real, modeled, and illustrative
 
-NexusForge is explicit about the boundary between the real Virtax substrate and the sandbox layers. Sandbox is the default local demo mode; live mode is wired to the same SDK calls but **has not been verified against a physical cluster in this environment**.
+NexusForge is explicit about the boundary between the real Virtax substrate and the sandbox layers. Sandbox is only selected explicitly with `NF_MODE=sandbox`; live mode (`NF_MODE=live`) is wired to the same SDK calls but **has not been verified against a physical cluster in this environment**.
 
-| Thing | Sandbox mode (default) | Live mode (target) |
+| Thing | Sandbox mode (`NF_MODE=sandbox`, explicit) | Live mode (`NF_MODE=live`, target) |
 | --- | --- | --- |
 | Machines, boot disks, networks, points, lifecycle, resize, egress, exec calls | Real `virtax@0.1.19` SDK calls answered by the official `virtax/testing` fake control plane in-process | Real `virtax@0.1.19` SDK calls against `VIRTAX_API` |
 | Golden snapshot, clones, environments, rollback, cleanup, vCPU/RAM resize + `machine.get` shape verification | Real control-plane objects and shape read-back through the SDK (the fake control plane records the resize) | Same code path; not exercised here |
@@ -208,7 +226,7 @@ NexusForge is explicit about the boundary between the real Virtax substrate and 
 | Authentication / RBAC | Real token middleware when `NF_AUTH_TOKENS` / `NF_API_TOKEN` is set; disabled by default for local demo | Same |
 | Settings, audit trail, stress runs | Persisted in SQLite (`node:sqlite`); transient workloads, environments and templates are not restored on restart (in-flight stress runs are marked failed) | Same |
 
-Not implemented, and not claimed: instant memory cloning, multi-host scheduling beyond Virtax's own `on:` placement, automatic live migration of workloads (only explicit environment migration via `machine.move`), full SAST/SCA/CVE advisory engines, a guest telemetry agent, or live-cluster verification (no credentials were available). In sandbox mode, no guest command is actually executed — the honest caveat is printed in the UI, API state (`meta.telemetryNote`), logs and benchmark results.
+Not implemented, and not claimed: instant memory cloning, multi-host scheduling beyond Virtax's own `on:` placement, automatic live migration of workloads (only explicit environment migration via `machine.move`), full SAST/SCA/CVE advisory engines, a guest telemetry agent, or live-cluster verification (no credentials were available; see [LIVE_VERIFICATION.md](LIVE_VERIFICATION.md) for the exact pending checklist and [BENCHMARKS.md](BENCHMARKS.md) for why sandbox timings are not physical measurements). In sandbox mode, no guest command is actually executed — the honest caveat is printed in the UI, API state (`meta.telemetryNote`), logs and benchmark results.
 
 ## CLI
 
@@ -252,8 +270,11 @@ Key REST endpoints (all JSON). When `NF_AUTH_TOKENS` / `NF_API_TOKEN` is configu
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `PORT` | `8787` | API + dashboard port |
-| `VIRTAX_API` | unset | Virtax endpoint. Unset → Sandbox mode (`virtax/testing` in-process) |
-| `VIRTAX_API_KEY` | unset | API key for live mode |
+| `NF_MODE` | **required** (no default) | `live` or `sandbox`. Missing/invalid aborts startup; live never falls back to sandbox |
+| `VIRTAX_API` | unset | Required for `NF_MODE=live`. Bare control address/DNS name (port 7400) or `https://api.example.com` |
+| `VIRTAX_API_KEY` | unset | Required for `NF_MODE=live`. Operator API key; never commit or log it |
+| `NODE_EXTRA_CA_CERTS` | unset | Path to a cluster `ca.pem` when the Virtax control API uses a private CA |
+| `NF_ENV_FILE` | unset | Optional single explicit env file path; when unset, `.env` in the workspace root and `server/` are loaded |
 | `NF_BASE_IMAGE` | `docker.io/library/alpine:3.20` | OCI image used to build the golden snapshot |
 | `NF_SEED` | `true` | Set `false` to skip the seed environment and demo workloads |
 | `NF_DB_PATH` | `data/nexusforge.db` | SQLite archive for settings, audit and stress runs |
@@ -269,7 +290,7 @@ Key REST endpoints (all JSON). When `NF_AUTH_TOKENS` / `NF_API_TOKEN` is configu
 
 ## Five-minute demo script
 
-1. **Overview** — point out Sandbox badge and honest telemetry note; 4 engines, one control plane; cluster capacity across 3 workers.
+1. **Overview** — point out the explicit Sandbox badge and honest telemetry note; 4 engines, one control plane; cluster capacity across 3 workers. (For a live-cluster demo, follow the three-minute live script in [LIVE_VERIFICATION.md](LIVE_VERIFICATION.md).)
 2. **Stress Test → Run stress test** — 20 lane cards grouped by engine light up; `ci-checkout-v2` fails once, gets rebuilt in a fresh microVM; VMShield lanes restore from snapshots; the 8 checks flip to passed; cleanup shows 0 leaked resources.
 3. Click the recovered lane (or any VMShield lane) — logs labelled as sandbox-modeled, timings, sizing check, isolation/egress read-backs + active probe, pre-snapshot and rollback evidence, before/after machine IDs.
 4. **Workloads → New workload** — submit a VMShield strict scan or a Forge Runtime command with `fail once` enabled to show auto-recovery live; toggle auto-cleanup off and run a command to see a retained environment appear under **Environments**.

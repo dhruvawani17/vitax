@@ -843,9 +843,9 @@ export function StressTest() {
                 <span className="font-medium text-amber-200">Sandbox caveats:</span> in {run?.mode ?? state?.meta.mode ?? "sandbox"} mode
                 the official <span className="font-mono">virtax/testing</span> fake control plane answers those SDK calls in-process.
                 Commands run in a deterministic fake shell and step timings are simulated (milliseconds, not real build times); host and
-                workload telemetry is modeled from allocations. In live mode the same orchestration targets your cluster via{" "}
-                <span className="font-mono">VIRTAX_API</span> + <span className="font-mono">VIRTAX_API_KEY</span>, with real boot and
-                execution timings.
+                workload telemetry is modeled from allocations. In live mode (<span className="font-mono">NF_MODE=live</span>) the same orchestration
+                targets your cluster via <span className="font-mono">VIRTAX_API</span> + <span className="font-mono">VIRTAX_API_KEY</span>, with real boot and
+                execution timings; live mode refuses to start rather than falling back to sandbox.
               </p>
             </div>
           </div>

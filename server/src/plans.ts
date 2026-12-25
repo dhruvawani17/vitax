@@ -44,7 +44,6 @@ function shell(script: string): string[] {
  */
 export const EGRESS_PROBE_SCRIPT = `
 set +e
-PROBE() { command -v timeout >/dev/null 2>&1 && timeout "$1" "$@" >/dev/null 2>&1; }
 if command -v timeout >/dev/null 2>&1; then
   if timeout 5 wget -T 4 -q -O /dev/null https://example.com >/dev/null 2>&1; then echo "NF_PROBE tcp443=reachable"; else echo "NF_PROBE tcp443=blocked"; fi
   if timeout 5 nslookup example.com 1.1.1.1 >/dev/null 2>&1; then echo "NF_PROBE dns53=reachable"; else echo "NF_PROBE dns53=blocked"; fi

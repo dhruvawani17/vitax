@@ -96,6 +96,35 @@ interface ResolvedSpec {
   policyId: PolicyId;
 }
 
+export type RuntimeMode = "sandbox" | "live";
+
+/**
+ * Resolve the execution mode explicitly. Sandbox mode is never selected
+ * implicitly: production/live deployments must set NF_MODE=live together with
+ * VIRTAX_API and VIRTAX_API_KEY, and a broken live configuration fails
+ * startup instead of falling back to the in-process fake control plane.
+ */
+export function resolveRuntimeMode(env: NodeJS.ProcessEnv = process.env): RuntimeMode {
+  const raw = env.NF_MODE?.trim().toLowerCase();
+  if (!raw) {
+    throw new Error(
+      'NF_MODE is required. Set NF_MODE=live with VIRTAX_API + VIRTAX_API_KEY for a real Virtax cluster, or NF_MODE=sandbox for the explicit local virtax/testing demo.',
+    );
+  }
+  if (raw !== "live" && raw !== "sandbox") {
+    throw new Error(`NF_MODE must be "live" or "sandbox" (got "${env.NF_MODE}")`);
+  }
+  if (raw === "live") {
+    if (!env.VIRTAX_API?.trim()) {
+      throw new Error("NF_MODE=live requires VIRTAX_API to point at the Virtax control API");
+    }
+    if (!env.VIRTAX_API_KEY?.trim()) {
+      throw new Error("NF_MODE=live requires VIRTAX_API_KEY for the Virtax control API");
+    }
+  }
+  return raw;
+}
+
 export interface EnvironmentInput {
   name?: unknown;
   policyId?: unknown;
@@ -275,7 +304,7 @@ export class Runtime {
 
   constructor(store = new Store()) {
     this.store = store;
-    const mode: "sandbox" | "live" = process.env.VIRTAX_API?.trim() ? "live" : "sandbox";
+    const mode = resolveRuntimeMode();
     const settings = sanitizeSettings(store.getSettings() ?? {}, defaultSettings());
     const seededStress = store.listStressRuns(10).map((run) =>
       run.status === "running"
@@ -324,12 +353,17 @@ export class Runtime {
   // Boot & connection
   // -------------------------------------------------------------------------
 
-  start(): void {
+  start(): Promise<void> {
     this.initPromise = this.initialize();
+    return this.initPromise;
   }
 
   async ready(): Promise<void> {
-    await this.initPromise;
+    try {
+      await this.initPromise;
+    } catch {
+      // initialize() records the failure in meta; the check below surfaces it as 503.
+    }
     if (this.state.meta.status === "error" || !this.client) {
       throw new HttpError(503, this.state.meta.initError ?? "Virtax control plane is not available");
     }
@@ -363,8 +397,10 @@ export class Runtime {
         this.client = await connect({ endpoint: "sandbox://in-process", apiKey: "sandbox" });
       } else {
         const endpoint = process.env.VIRTAX_API?.trim();
+        const apiKey = process.env.VIRTAX_API_KEY?.trim();
         if (!endpoint) throw new Error("VIRTAX_API is not set");
-        this.client = await connect({ endpoint, apiKey: process.env.VIRTAX_API_KEY?.trim() });
+        if (!apiKey) throw new Error("VIRTAX_API_KEY is not set");
+        this.client = await connect({ endpoint, apiKey });
       }
 
       const version = await this.client.cluster.version();
@@ -415,6 +451,7 @@ export class Runtime {
       this.state.meta.initMessage = "Control plane initialization failed";
       bus.publish({ type: "meta.updated", payload: { ...this.state.meta } });
       this.audit("system", "critical", "Control plane initialization failed", message, { actor: "system" });
+      throw new Error(`Virtax initialization failed (${this.state.meta.mode} mode): ${message}`);
     }
   }
 
@@ -1313,15 +1350,17 @@ export class Runtime {
     const currentCpus = current.shape?.cpus ?? current.cpus;
     const currentMemMb = Math.round(Number(current.shape?.memory ?? current.memory) / MiB(1));
     const wantedMem = Math.max(128, memoryMb);
-    if (currentCpus !== cpus || currentMemMb !== wantedMem) {
-      let resized: Machine | undefined;
+    // Virtax memory sizes move in 128 MiB steps; round up to the next valid step.
+    const alignedMem = Math.max(128, Math.ceil(wantedMem / 128) * 128);
+    if (currentCpus !== cpus || currentMemMb !== alignedMem) {
+      let resized: Machine;
       try {
-        resized = await client.machine.resize(current.id, { cpus, memory: MiB(wantedMem) });
+        resized = await client.machine.resize(current.id, { cpus, memory: MiB(alignedMem) });
       } catch (error) {
         // Virtax grows memory in 128 MiB steps from the point's starting size;
         // fall back to the next valid step at or above the requested amount.
         const rounded = Math.max(128, 512 + Math.ceil((wantedMem - 512) / 128) * 128);
-        if (rounded !== wantedMem) {
+        if (rounded !== alignedMem) {
           try {
             resized = await client.machine.resize(current.id, { cpus, memory: MiB(rounded) });
           } catch {
@@ -1331,13 +1370,25 @@ export class Runtime {
           throw error;
         }
       }
+      // A running machine keeps at least the memory it started with: resizing
+      // below that only takes effect after a stop + start. Do that explicitly
+      // so the reported allocation is the memory the guest actually has.
+      if (alignedMem < currentMemMb) {
+        await client.machine.stop(resized.id, { force: true, grace: 1, wait: true });
+        const arrival = await client.machine.start(resized.id, { wait: true });
+        if ("calledOff" in arrival) {
+          throw new Error(`MicroVM could not restart at ${alignedMem} MiB: ${arrival.why}`);
+        }
+      }
       current = await client.machine.get(resized.id);
     }
     const actualCpus = current.shape?.cpus ?? current.cpus;
     const actualMemMb = Math.round(Number(current.shape?.memory ?? current.memory) / MiB(1));
-    if (actualCpus !== cpus || actualMemMb < memoryMb) {
+    const waiting = current.waiting ?? "";
+    const shrinkPending = /cannot be changed|guest keeps|keeps \d+ MiB/.test(waiting);
+    if (actualCpus !== cpus || actualMemMb < wantedMem || shrinkPending) {
       throw new Error(
-        `MicroVM shape verification failed: requested ${cpus} vCPU / ${memoryMb} MiB but Virtax reports ${actualCpus} vCPU / ${actualMemMb} MiB`,
+        `MicroVM shape verification failed: requested ${cpus} vCPU / ${memoryMb} MiB but Virtax reports ${actualCpus} vCPU / ${actualMemMb} MiB${waiting ? ` (${waiting})` : ""}`,
       );
     }
     return { machine: current, cpus: actualCpus, memoryMb: actualMemMb };
@@ -3108,14 +3159,33 @@ export class Runtime {
       const snapshotMs = Date.now() - snapStarted;
 
       const cleanStarted = Date.now();
+      const removedMachineId = machineId;
+      const removedDiskId = bootDiskId;
+      const removedPointId = pointId;
+      const removedNetworkId = networkId;
       await this.removeMachineAndBoot(machineId);
       machineId = undefined;
       await this.removePointSafe(pointId);
       pointId = undefined;
       await this.removeNetworkSafe(networkId);
       networkId = undefined;
+      const gone = async (read: () => Promise<unknown>): Promise<boolean> => {
+        try {
+          await read();
+          return false;
+        } catch (error) {
+          if (failed(error, "missing")) return true;
+          throw error;
+        }
+      };
+      const checks = await Promise.all([
+        removedMachineId ? gone(() => client.machine.get(removedMachineId as MachineId)) : Promise.resolve(true),
+        removedDiskId ? gone(() => client.disk.get(removedDiskId as DiskId)) : Promise.resolve(true),
+        removedPointId ? gone(() => client.point.get(removedPointId as PointId)) : Promise.resolve(true),
+        removedNetworkId ? gone(() => client.network.get(removedNetworkId as NetworkId)) : Promise.resolve(true),
+      ]);
       const cleanupMs = Date.now() - cleanStarted;
-      const cleaned = true;
+      const cleaned = checks.every(Boolean);
       const result: BenchmarkResult = {
         id,
         at: Date.now(),
@@ -3132,15 +3202,16 @@ export class Runtime {
         execOutput,
         cleaned,
         note:
-          this.state.meta.mode === "sandbox"
-            ? "Sandbox timing: measures the in-process virtax/testing fake control plane, not a physical microVM boot. Configure VIRTAX_API + VIRTAX_API_KEY on a live cluster for real numbers."
-            : "Live cluster timing: network create, VM boot/resize, in-guest exec, snapshot capture and verified cleanup measured against Virtax.",
+          (this.state.meta.mode === "sandbox"
+            ? "Sandbox timing: measures the in-process virtax/testing fake control plane, not a physical microVM boot. Configure NF_MODE=live with VIRTAX_API + VIRTAX_API_KEY on a live cluster for real numbers."
+            : "Live cluster timing: network create, VM boot/resize, in-guest exec, snapshot capture and verified cleanup measured against Virtax.") +
+          (cleaned ? "" : " CLEANUP VERIFICATION FAILED: at least one benchmark resource is still present."),
       };
       this.audit(
         "system",
-        "success",
-        "Benchmark completed",
-        `${result.mode} · ${result.worker} · ${result.cpus} vCPU / ${result.memoryMb} MiB · provision ${result.provisionMs} ms · exec ${result.execMs} ms · snapshot ${result.snapshotMs} ms · cleanup ${result.cleanupMs} ms`,
+        cleaned ? "success" : "critical",
+        cleaned ? "Benchmark completed" : "Benchmark cleanup verification failed",
+        `${result.mode} · ${result.worker} · ${result.cpus} vCPU / ${result.memoryMb} MiB · provision ${result.provisionMs} ms · exec ${result.execMs} ms · snapshot ${result.snapshotMs} ms · cleanup ${result.cleanupMs} ms · cleaned=${cleaned}`,
         { host: result.worker },
       );
       return result;

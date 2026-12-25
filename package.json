@@ -8,7 +8,11 @@
     "build": "pnpm --filter @nexusforge/web build && pnpm --filter @nexusforge/server typecheck",
     "start": "pnpm --filter @nexusforge/server start",
     "typecheck": "pnpm -r typecheck",
-    "cli": "node cli/nexusforge.mjs"
+    "cli": "node cli/nexusforge.mjs",
+    "verify:mode": "bash scripts/test-mode-failfast.sh",
+    "verify:sandbox": "bash scripts/verify-sandbox.sh",
+    "verify:live": "bash scripts/verify-live.sh",
+    "benchmark:live": "node scripts/benchmark-live.mjs"
   },
   "devDependencies": {
     "concurrently": "^9.1.2"

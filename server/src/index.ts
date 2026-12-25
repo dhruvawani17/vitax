@@ -12,7 +12,12 @@ import { POLICIES } from "./policies.js";
 import type { BusEvent, Engine, WorkloadStatus } from "./types.js";
 
 // Load environment files from the workspace root and the server directory.
-for (const candidate of [path.resolve(process.cwd(), "../.env"), path.resolve(process.cwd(), ".env")]) {
+// NF_ENV_FILE can point at a single explicit file (useful for deployments and
+// isolated startup tests); otherwise both default locations are checked.
+const envFiles = process.env.NF_ENV_FILE
+  ? [path.resolve(process.env.NF_ENV_FILE)]
+  : [path.resolve(process.cwd(), "../.env"), path.resolve(process.cwd(), ".env")];
+for (const candidate of envFiles) {
   if (existsSync(candidate)) loadEnv({ path: candidate, override: false });
 }
 
@@ -20,8 +25,13 @@ const PORT = Number(process.env.PORT ?? process.env.NF_PORT ?? 8787);
 const HOST = process.env.HOST ?? "0.0.0.0";
 const WEB_DIST = fileURLToPath(new URL("../../web/dist", import.meta.url));
 
-const runtime = new Runtime();
-runtime.start();
+let runtime: Runtime;
+try {
+  runtime = new Runtime();
+} catch (error) {
+  console.error(`[nexusforge] FATAL: ${errorMessage(error)}`);
+  process.exit(1);
+}
 
 const app = express();
 app.disable("x-powered-by");
@@ -76,8 +86,9 @@ function environmentInputFromBody(body: unknown): EnvironmentInput {
 
 app.get("/api/health", (_req, res) => {
   const state = runtime.getState();
-  res.json({
-    ok: true,
+  const healthy = runtime.isReady() && state.meta.status === "ready";
+  res.status(state.meta.status === "error" ? 503 : 200).json({
+    ok: healthy,
     status: state.meta.status,
     mode: state.meta.mode,
     label: state.meta.label,
@@ -600,22 +611,56 @@ app.use((err: unknown, req: Request, res: Response, _next: NextFunction) => {
   res.status(status).json({ error: message });
 });
 
-const server = app.listen(PORT, HOST, () => {
-  console.log(`[nexusforge] API listening on http://localhost:${PORT} · mode=${runtime.getState().meta.mode} · auth=${authEnabled() ? "token + RBAC enabled" : "off (set NF_AUTH_TOKENS or NF_API_TOKEN to enable)"} · dashboard=${existsSync(path.join(WEB_DIST, "index.html")) ? "web/dist" : "run vite dev"}`);
-});
-
+let server: ReturnType<typeof app.listen> | undefined;
 let shuttingDown = false;
-async function shutdown(signal: string): Promise<void> {
+
+async function shutdown(signal: string, exitCode = 0): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`\n[nexusforge] ${signal} received — shutting down`);
-  server.close();
+  server?.close();
   try {
     await runtime.close();
   } catch {
     // ignore close failures
   }
-  process.exit(0);
+  process.exit(exitCode);
 }
+
+async function main(): Promise<void> {
+  try {
+    await runtime.start();
+  } catch (error) {
+    console.error(`[nexusforge] FATAL: ${errorMessage(error)}`);
+    console.error("[nexusforge] Startup aborted; no fallback to sandbox mode was attempted.");
+    try {
+      await runtime.close();
+    } catch {
+      // ignore close failures during failed startup
+    }
+    process.exit(1);
+  }
+  const meta = runtime.getState().meta;
+  if (!runtime.isReady() || meta.status !== "ready") {
+    console.error(`[nexusforge] FATAL: control plane did not become ready (${meta.initError ?? meta.status})`);
+    try {
+      await runtime.close();
+    } catch {
+      // ignore
+    }
+    process.exit(1);
+  }
+  if (meta.mode === "sandbox") {
+    console.warn("[nexusforge] Explicit sandbox mode: virtax/testing fake control plane; guest execution is simulated. Do not use sandbox results as live verification.");
+  }
+  if (meta.mode === "live" && !authEnabled()) {
+    console.warn("[nexusforge] WARNING: token auth is disabled on a live cluster — set NF_AUTH_TOKENS or NF_API_TOKEN.");
+  }
+  server = app.listen(PORT, HOST, () => {
+    console.log(`[nexusforge] API listening on http://localhost:${PORT} · mode=${meta.mode} · auth=${authEnabled() ? "token + RBAC enabled" : "off (set NF_AUTH_TOKENS or NF_API_TOKEN to enable)"} · dashboard=${existsSync(path.join(WEB_DIST, "index.html")) ? "web/dist" : "run vite dev"}`);
+  });
+}
+
 process.on("SIGINT", () => void shutdown("SIGINT"));
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
+void main();
